@@ -1,14 +1,16 @@
 // Copyright 2026 Keven Crick
 // Licensed under the Apache License, Version 2.0.
 //
-// path1_bf16_q4.cu: Path 1 — BF16 -> Q4_0(g=32) + exact_leader
+// path1_bf16_q4.cu: Path 1 — BF16 -> group-32 symmetric INT4 proxy (Q4_0-style layout) + exact_leader
 //
 // Implements:
-// - Offline FP64-certified Q4_0(g=32) packing with Higham rounding-slack radii
-// - Custom 94%-SOL BF16 exact baseline (zero full-V logit writes for K=1)
-// - cuBLAS BF16 Tensor Core baseline
-// - Exact 4-bit screened forward (dp4a and fp32 Stage 1, M=1..16, K=1..64,
-//   configurable exact_leader vs max(lb) for 2x2 ablation, zero-sync fallback)
+// - Offline FP64-certified group-32 INT4 packing with Higham rounding-slack radii,
+//   supporting both E4H_ENC_ABSMAX_DIV7 (d = fp16(amax/7)) and E4H_ENC_GGML_Q4_0 (d = fp16(signed_max/-8))
+// - Batch-optimized same-contract BF16 exact baseline (0-ULP identical FMA order, zero full-V writes for K=1)
+// - cuBLAS BF16 Tensor Core baseline (separate BF16-input arithmetic contract)
+// - Exact 4-bit screened forward (dp4a M=1..17 and fp32 M=1 only, K=1..64, exact_leader vs max(lb),
+//   race-free read-only overflow filter, zero-sync fallback)
+// - Live CUDA actual-bounds audit mode comparing GPU Stage-1 [L_i, U_i] against dense CUDA reference
 
 #include "common.cuh"
 #include <string.h>
@@ -56,10 +58,12 @@ __device__ __forceinline__ float bf16_row_dot_warp(
 }
 
 // ============================================================================
-// Offline Q4_0(g=32) packer with FP64 exact residual norm & non-finite check.
+// Offline group-32 symmetric INT4 packer (Q4_0-style layout) with FP64 exact
+// residual norm & non-finite check.
 // Block layout per 32 weights: 16 bytes packed nibbles where byte j in [0..15]
 // stores u[j] in low nibble [3:0] and u[j+16] in high nibble [7:4], u = q + 8.
 // ============================================================================
+template <bool GGML_ENC>
 __global__ void k_pack_bf16_q4(
     const __nv_bfloat16* __restrict__ w_bf16,
     int32_t V,
@@ -88,24 +92,45 @@ __global__ void k_pack_bf16_q4(
     for (int b = 0; b < nb; ++b) {
         const float wv = __bfloat162float(wr[(b << 5) + lane]);
         if (!isfinite(wv) || fabsf(wv) > E4H_MAX_SAFE_W_ABS) row_nf = 1;
+
         float amax = fabsf(wv);
+        float smax = wv;
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
-            float o = __shfl_xor_sync(0xFFFFFFFFu, amax, off);
-            if (o > amax) amax = o;
+            float oa = __shfl_xor_sync(0xFFFFFFFFu, amax, off);
+            float os = __shfl_xor_sync(0xFFFFFFFFu, smax, off);
+            if (oa > amax) { amax = oa; smax = os; }
         }
-        const __half d_h = __float2half_rn(amax / 7.0f);
-        const float  d_f = __half2float(d_h);
+
+        __half d_h;
+        float  d_f;
+        int32_t q = 0;
+        if constexpr (GGML_ENC) {
+            // ggml quantize_row_q4_0_ref: d = signed_max_abs / -8.0f, u = clamp(trunc(w/d + 8.5f), 0, 15)
+            d_h = __float2half_rn(smax / -8.0f);
+            d_f = __half2float(d_h);
+            if (d_f != 0.0f && isfinite(wv)) {
+                const float id = 1.0f / d_f;
+                const float x0 = wv * id;
+                int32_t ui = (int32_t) (x0 + 8.5f);
+                if (ui < 0)  ui = 0;
+                if (ui > 15) ui = 15;
+                q = ui - 8;
+            }
+        } else {
+            // Group-32 symmetric INT4 proxy: d = fp16(amax / 7.0f), q = clamp(rn(w/d), -8, 7)
+            d_h = __float2half_rn(amax / 7.0f);
+            d_f = __half2float(d_h);
+            if (d_f > 0.0f && isfinite(wv)) {
+                int32_t r = __float2int_rn(wv / d_f);
+                if (r > 7)  r = 7;
+                if (r < -8) r = -8;
+                q = r;
+            }
+        }
         if (!isfinite(d_f)) row_nf = 1;
         if (lane == 0) sc_r[b] = d_h;
 
-        int32_t q = 0;
-        if (d_f > 0.0f && isfinite(wv)) {
-            int32_t r = __float2int_rn(wv / d_f);
-            if (r > 7)  r = 7;
-            if (r < -8) r = -8;
-            q = r;
-        }
         const uint32_t u = (uint32_t) (q + 8); // [0..15]
         const uint32_t u_hi = __shfl_down_sync(0xFFFFFFFFu, u, 16);
         if (lane < 16) {
@@ -144,7 +169,8 @@ __global__ void k_pack_bf16_q4(
 }
 
 // ============================================================================
-// Custom 94%-SOL BF16 exact baseline (zero full-V logit writes for K=1).
+// Custom same-contract BF16 exact baseline (zero full-V logit writes for K=1).
+// Single-row version (used for M=1 and selective fallback rows).
 // ============================================================================
 __global__ void k_bf16_exact_block_reduce_k1(
     const __nv_bfloat16* __restrict__ w_bf16,
@@ -152,7 +178,7 @@ __global__ void k_bf16_exact_block_reduce_k1(
     int32_t V,
     int32_t D,
     int32_t M,
-    uint64_t* __restrict__ block_top, // [M, gridDim.x]
+    uint64_t* __restrict__ block_top,      // [M, gridDim.x]
     const int32_t* __restrict__ row_filter // nullptr -> run all m; else run only if row_filter[m] != 0
 ) {
     const int m = blockIdx.y;
@@ -197,6 +223,95 @@ __global__ void k_bf16_exact_block_reduce_k1(
     }
 }
 
+// Batch-optimized same-contract BF16 baseline (reads each weight row ONCE across M_FIXED tokens,
+// executing the exact 0-ULP bit-identical per-lane FMA order & warp sum as bf16_row_dot_warp!).
+template <int M_FIXED>
+__global__ void k_bf16_exact_block_reduce_k1_batched(
+    const __nv_bfloat16* __restrict__ w_bf16,
+    const float*         __restrict__ x,      // [M_actual, D]
+    int32_t V,
+    int32_t D,
+    int32_t M_actual,
+    uint64_t* __restrict__ block_top          // [M_actual, gridDim.x]
+) {
+    extern __shared__ float smem_x[]; // [M_FIXED, D]
+    for (int idx = threadIdx.x; idx < M_actual * D; idx += blockDim.x) {
+        smem_x[idx] = x[idx];
+    }
+    __syncthreads();
+
+    const int warp_id = threadIdx.x >> 5;
+    const int lane    = threadIdx.x & 31;
+    const int nwarps  = blockDim.x >> 5;
+    const int n_vec   = D >> 3;
+    const int rows_per_block = nwarps * 4;
+
+    uint64_t best_key[M_FIXED];
+    #pragma unroll
+    for (int m = 0; m < M_FIXED; ++m) best_key[m] = 0ull;
+
+    for (int base_row = blockIdx.x * rows_per_block; base_row < V; base_row += gridDim.x * rows_per_block) {
+        for (int r = warp_id; r < rows_per_block; r += nwarps) {
+            const int row = base_row + r;
+            if (row >= V) break;
+            const uint4* w4 = reinterpret_cast<const uint4*>(w_bf16 + (size_t) row * D);
+            float acc[M_FIXED];
+            #pragma unroll
+            for (int m = 0; m < M_FIXED; ++m) acc[m] = 0.0f;
+
+            for (int idx = lane; idx < n_vec; idx += 32) {
+                const uint4 wv = __ldg(&w4[idx]);
+                const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&wv);
+                const float2 w0 = __bfloat1622float2(b2[0]);
+                const float2 w1 = __bfloat1622float2(b2[1]);
+                const float2 w2 = __bfloat1622float2(b2[2]);
+                const float2 w3 = __bfloat1622float2(b2[3]);
+
+                #pragma unroll
+                for (int m = 0; m < M_FIXED; ++m) {
+                    if (m >= M_actual) break;
+                    const float4* x4 = reinterpret_cast<const float4*>(smem_x + (size_t) m * D);
+                    const float4 xa = x4[(idx << 1)];
+                    const float4 xb = x4[(idx << 1) + 1];
+                    acc[m] = fmaf(w0.x, xa.x, acc[m]);
+                    acc[m] = fmaf(w0.y, xa.y, acc[m]);
+                    acc[m] = fmaf(w1.x, xa.z, acc[m]);
+                    acc[m] = fmaf(w1.y, xa.w, acc[m]);
+                    acc[m] = fmaf(w2.x, xb.x, acc[m]);
+                    acc[m] = fmaf(w2.y, xb.y, acc[m]);
+                    acc[m] = fmaf(w3.x, xb.z, acc[m]);
+                    acc[m] = fmaf(w3.y, xb.w, acc[m]);
+                }
+            }
+            #pragma unroll
+            for (int m = 0; m < M_FIXED; ++m) {
+                if (m >= M_actual) break;
+                const float dot = warp_sum_f32(acc[m]);
+                if (lane == 0) {
+                    const uint64_t key = pack_score_id(dot, row);
+                    if (key > best_key[m]) best_key[m] = key;
+                }
+            }
+        }
+    }
+
+    __shared__ uint64_t s_top[M_FIXED][8];
+    if (lane == 0) {
+        #pragma unroll
+        for (int m = 0; m < M_FIXED; ++m) s_top[m][warp_id] = best_key[m];
+    }
+    __syncthreads();
+
+    if (threadIdx.x < M_actual) {
+        const int m = threadIdx.x;
+        uint64_t bmax = 0ull;
+        for (int w = 0; w < nwarps; ++w) {
+            if (s_top[m][w] > bmax) bmax = s_top[m][w];
+        }
+        block_top[(size_t) m * gridDim.x + blockIdx.x] = bmax;
+    }
+}
+
 __global__ void k_bf16_exact_finish_k1(
     const __nv_bfloat16* __restrict__ w_bf16,
     const float*         __restrict__ x,
@@ -227,7 +342,6 @@ __global__ void k_bf16_exact_finish_k1(
         }
         __syncthreads();
     }
-    // Re-evaluate exact dot on the winning row with 1 warp to recover exact IEEE float bits (incl. NaN/-0)
     if (threadIdx.x < 32) {
         const int32_t win_id = unpack_id(s_best[0]);
         const float win_val  = bf16_row_dot_warp(w_bf16 + (size_t) win_id * D,
@@ -277,10 +391,11 @@ __global__ void k_bf16_exact_full_logits(
 }
 
 // ============================================================================
-// Stage 1: Q4_0(g=32) __dp4a screening kernel (M = 1..8 batched weight reuse!)
-// Reads each Q4_0 weight block ONCE across all M batch rows!
+// Stage 1: Group-32 4-bit __dp4a screening kernel (M = 1..8 batched weight reuse!)
+// Reads each 4-bit weight block ONCE across all M batch rows!
+// WRITE_LB == false on production path (zero extra traffic); true in live CUDA audit.
 // ============================================================================
-template <int M_FIXED>
+template <int M_FIXED, bool WRITE_LB = false>
 __global__ void k_q4_screen_dp4a(
     const uint8_t* __restrict__ q4_nibbles, // [V, D/2]
     const __half*  __restrict__ q4_scales,  // [V, D/32]
@@ -297,15 +412,12 @@ __global__ void k_q4_screen_dp4a(
     int32_t M_actual,
     int32_t use_exact_leader,
     float*    __restrict__ u_buf,           // [M, V]
+    float*    __restrict__ l_buf,           // [M, V] or nullptr when !WRITE_LB
     uint64_t* __restrict__ block_top,       // [M, gridDim.x]
-    uint64_t* __restrict__ block_lb         // [M, gridDim.x] per-CTA max(L_i) for safe T = max(T_0, s_j)
+    uint64_t* __restrict__ block_lb         // [M, gridDim.x]
 ) {
     const int nb = D >> 5;
     extern __shared__ uint8_t smem_raw[];
-    // Layout in shared memory:
-    // xq_s: [M_FIXED, D] int8 (aligned 16B)
-    // xd_s: [M_FIXED, nb] float
-    // xs_s: [M_FIXED, nb] int32
     int8_t*  xq_s = reinterpret_cast<int8_t*>(smem_raw);
     float*   xd_s = reinterpret_cast<float*>(xq_s + ((size_t) M_FIXED * D));
     int32_t* xs_s = reinterpret_cast<int32_t*>(xd_s + ((size_t) M_FIXED * nb));
@@ -326,12 +438,10 @@ __global__ void k_q4_screen_dp4a(
         he[m] = (m < M_actual) ? h_err[m]  : 0.0f;
     }
 
-    // 8 threads per row -> 4 rows per warp -> 32 rows per 256-thread CTA!
-    // Each group of 8 lanes handles 1 row: lanes 0..7 stride over 32-weight blocks b = sublane, sublane+8, ...
     const int sub_lane = threadIdx.x & 7;
-    const int row_in_cta = threadIdx.x >> 3; // [0..31]
-    const int rows_per_cta = blockDim.x >> 3; // 32
-    constexpr int UNROLL_ROWS = 4; // 128 rows per CTA
+    const int row_in_cta = threadIdx.x >> 3;
+    const int rows_per_cta = blockDim.x >> 3;
+    constexpr int UNROLL_ROWS = 4;
     const int base_row = blockIdx.x * (rows_per_cta * UNROLL_ROWS);
 
     uint64_t local_top[M_FIXED];
@@ -352,7 +462,6 @@ __global__ void k_q4_screen_dp4a(
             const __half* sc_r = q4_scales + (size_t) row * nb;
 
             for (int b = sub_lane; b < nb; b += 8) {
-                // Single 16-byte coalesced load of 32 packed 4-bit weights
                 const uint4 wpack = __ldg(&nib4[b]);
                 const float dw = __half2float(__ldg(&sc_r[b]));
 
@@ -379,13 +488,12 @@ __global__ void k_q4_screen_dp4a(
                     s = __dp4a(whi1, xm_i32[5], s);
                     s = __dp4a(whi2, xm_i32[6], s);
                     s = __dp4a(whi3, xm_i32[7], s);
-                    s -= 8 * xs_s[(size_t) m * nb + b]; // avoid UB signed left-shift on negative xs
+                    s -= 8 * xs_s[(size_t) m * nb + b];
                     acc[m] = fmaf((float) s, dw * xd_s[(size_t) m * nb + b], acc[m]);
                 }
             }
         }
 
-        // Reduce across the 8 sub-lanes (lockstep across full warp)
         #pragma unroll
         for (int m = 0; m < M_FIXED; ++m) {
             if (m >= M_actual) break;
@@ -404,8 +512,11 @@ __global__ void k_q4_screen_dp4a(
                 const float delta = fmaf(rt, hn[m], wn * he[m]);
                 const float ub    = mid + delta;
                 const float lb    = mid - delta;
-                u_buf[(size_t) m * V + row] = (isfinite(ub) && isfinite(lb)) ? ub : NAN;
-                // Track argmax(mid) if exact_leader else max(L_i); always track T_0 = max(L_i)
+                const bool ok     = isfinite(ub) && isfinite(lb);
+                u_buf[(size_t) m * V + row] = ok ? ub : NAN;
+                if constexpr (WRITE_LB) {
+                    l_buf[(size_t) m * V + row] = ok ? lb : NAN;
+                }
                 const float key_score = use_exact_leader ? mid : lb;
                 const uint64_t k  = pack_score_id(key_score, row);
                 const uint64_t kl = pack_score_id(lb, row);
@@ -415,7 +526,6 @@ __global__ void k_q4_screen_dp4a(
         }
     }
 
-    // CTA-wide reduction of local_top[m] and local_lb[m] across the 32 row-leaders (sub_lane == 0)
     __shared__ uint64_t s_top[M_FIXED][32];
     __shared__ uint64_t s_lb[M_FIXED][32];
     if (sub_lane == 0) {
@@ -440,8 +550,9 @@ __global__ void k_q4_screen_dp4a(
 }
 
 // ============================================================================
-// Stage 1 (FP32-x variant): Q4_0(g=32) direct FP32 x screening (zero x-error).
+// Stage 1 (FP32-x variant): direct FP32 x screening (zero x-error, M == 1 only).
 // ============================================================================
+template <bool WRITE_LB = false>
 __global__ void k_q4_screen_fp32_m1(
     const uint8_t* __restrict__ q4_nibbles,
     const __half*  __restrict__ q4_scales,
@@ -452,6 +563,7 @@ __global__ void k_q4_screen_fp32_m1(
     int32_t D,
     int32_t use_exact_leader,
     float*    __restrict__ u_buf,
+    float*    __restrict__ l_buf,
     uint64_t* __restrict__ block_top,
     uint64_t* __restrict__ block_lb
 ) {
@@ -508,7 +620,11 @@ __global__ void k_q4_screen_fp32_m1(
             const float delta = __ldg(&r_tilde[row]) * hn;
             const float ub = acc + delta;
             const float lb = acc - delta;
-            u_buf[row] = (isfinite(ub) && isfinite(lb)) ? ub : NAN;
+            const bool ok  = isfinite(ub) && isfinite(lb);
+            u_buf[row] = ok ? ub : NAN;
+            if constexpr (WRITE_LB) {
+                l_buf[row] = ok ? lb : NAN;
+            }
             const float key_score = use_exact_leader ? acc : lb;
             const uint64_t k  = pack_score_id(key_score, row);
             const uint64_t kl = pack_score_id(lb, row);
@@ -534,9 +650,6 @@ __global__ void k_q4_screen_fp32_m1(
 
 // ============================================================================
 // Stage 1.5: Exact-Leader evaluation (Theorem 1 — 4 KiB read per token!).
-// Finds top-K distinct CTA leaders from block_top[M, num_blocks], evaluates
-// exact BF16 dot products on those K rows, and sets thresh[m] = min_{r=1..K} s_exact.
-// When use_exact_leader == 0 (K == 1 ablation Arm A), uses max(lb) directly.
 // ============================================================================
 __global__ void k_bf16_exact_leader_seed(
     const __nv_bfloat16* __restrict__ w_bf16,
@@ -554,14 +667,7 @@ __global__ void k_bf16_exact_leader_seed(
 ) {
     const int m = blockIdx.x;
     if (m >= M) return;
-    if (x_nf[m] != 0) {
-        if (threadIdx.x == 0) {
-            out_overflow[m] = 1;
-            out_thresh[m]   = NAN;
-        }
-        return;
-    }
-    if (num_blocks < K) {
+    if (x_nf[m] != 0 || num_blocks < K) {
         if (threadIdx.x == 0) {
             out_overflow[m] = 1;
             out_thresh[m]   = NAN;
@@ -599,7 +705,6 @@ __global__ void k_bf16_exact_leader_seed(
     }
 
     if (!use_exact_leader && K == 1) {
-        // Arm A (max(lb)): decode float from s_best[0] upper 32 bits
         if (threadIdx.x == 0) {
             uint32_t ord = (uint32_t)(s_best[0] >> 32);
             if (ord == 0u) {
@@ -614,7 +719,6 @@ __global__ void k_bf16_exact_leader_seed(
         return;
     }
 
-    // Evaluate exact BF16 dot product on the K leader rows (8 warps in parallel!)
     const int warp_id = threadIdx.x >> 5;
     const int lane    = threadIdx.x & 31;
     const int nwarps  = blockDim.x >> 5;
@@ -628,7 +732,6 @@ __global__ void k_bf16_exact_leader_seed(
     }
     __syncthreads();
 
-    // Also reduce T_0 = max_i L_i for K == 1 safe threshold T = max(T_0, s_j)
     float t0_val = -INFINITY;
     if (K == 1 && block_lb != nullptr) {
         const uint64_t* bl = block_lb + (size_t) m * num_blocks;
@@ -708,7 +811,7 @@ __global__ void k_bf16_verify_cands(
     }
 }
 
-// Record survivor counts & check if any batch row needs fallback (zero host sync!)
+// Record survivor counts & mark overflow if total count is outside [K, max_cand] (zero host sync!)
 __global__ void k_finalize_stats(
     const int32_t* __restrict__ cand_counts,
     int32_t*       __restrict__ overflow,
@@ -734,12 +837,15 @@ __global__ void k_finalize_stats(
 
 extern "C" {
 
-cudaError_t e4h_pack_bf16_q4(const __nv_bfloat16* d_w_bf16, int32_t V, int32_t D,
-                             e4h_bf16_q4_weights_t* out_w, cudaStream_t stream) {
+cudaError_t e4h_pack_bf16_q4_ex(const __nv_bfloat16* d_w_bf16, int32_t V, int32_t D,
+                                e4h_q4_encoder_t encoder,
+                                e4h_bf16_q4_weights_t* out_w, cudaStream_t stream) {
     if (!d_w_bf16 || !out_w || V <= 0 || D <= 0 || (D % 32) != 0) return cudaErrorInvalidValue;
+    if (encoder != E4H_ENC_ABSMAX_DIV7 && encoder != E4H_ENC_GGML_Q4_0) return cudaErrorInvalidValue;
     memset(out_w, 0, sizeof(*out_w));
     out_w->V = V;
     out_w->D = D;
+    out_w->encoder = encoder;
     out_w->d_w_bf16 = d_w_bf16;
 
     cudaError_t err;
@@ -752,19 +858,36 @@ cudaError_t e4h_pack_bf16_q4(const __nv_bfloat16* d_w_bf16, int32_t V, int32_t D
     ALLOC(d_nf, sizeof(int32_t));
     #undef ALLOC
 
-    cudaMemsetAsync(d_nf, 0, sizeof(int32_t), stream);
+    err = cudaMemsetAsync(d_nf, 0, sizeof(int32_t), stream);
+    if (err != cudaSuccess) { cudaFree(d_nf); e4h_free_bf16_q4(out_w); return err; }
     const int warps_per_blk = 8;
     const int grid = (V + warps_per_blk - 1) / warps_per_blk;
-    e4h::k_pack_bf16_q4<<<grid, warps_per_blk * 32, 0, stream>>>(
-        d_w_bf16, V, D, out_w->d_q4_nibbles, out_w->d_q4_scales,
-        out_w->d_r_tilde, out_w->d_w_hat_norm, d_nf
-    );
+    if (encoder == E4H_ENC_GGML_Q4_0) {
+        e4h::k_pack_bf16_q4<true><<<grid, warps_per_blk * 32, 0, stream>>>(
+            d_w_bf16, V, D, out_w->d_q4_nibbles, out_w->d_q4_scales,
+            out_w->d_r_tilde, out_w->d_w_hat_norm, d_nf
+        );
+    } else {
+        e4h::k_pack_bf16_q4<false><<<grid, warps_per_blk * 32, 0, stream>>>(
+            d_w_bf16, V, D, out_w->d_q4_nibbles, out_w->d_q4_scales,
+            out_w->d_r_tilde, out_w->d_w_hat_norm, d_nf
+        );
+    }
+    err = cudaGetLastError();
+    if (err != cudaSuccess) { cudaFree(d_nf); e4h_free_bf16_q4(out_w); return err; }
+
     int32_t h_nf = 0;
     err = cudaMemcpyAsync(&h_nf, d_nf, sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
-    cudaStreamSynchronize(stream);
+    if (err == cudaSuccess) err = cudaStreamSynchronize(stream);
     cudaFree(d_nf);
+    if (err != cudaSuccess) { e4h_free_bf16_q4(out_w); return err; }
     out_w->has_nonfinite = h_nf;
-    return err;
+    return cudaSuccess;
+}
+
+cudaError_t e4h_pack_bf16_q4(const __nv_bfloat16* d_w_bf16, int32_t V, int32_t D,
+                             e4h_bf16_q4_weights_t* out_w, cudaStream_t stream) {
+    return e4h_pack_bf16_q4_ex(d_w_bf16, V, D, E4H_ENC_ABSMAX_DIV7, out_w, stream);
 }
 
 void e4h_free_bf16_q4(e4h_bf16_q4_weights_t* w) {
@@ -780,22 +903,50 @@ cudaError_t e4h_bf16_exact_baseline(const __nv_bfloat16* d_w_bf16, const float* 
                                     int32_t V, int32_t D, int32_t M, int32_t K,
                                     float* d_out_vals, int32_t* d_out_ids,
                                     e4h_work_buffer_t* wb, cudaStream_t stream) {
-    if (!d_w_bf16 || !d_x || !d_out_vals || !d_out_ids || !wb) return cudaErrorInvalidValue;
+    if (!d_w_bf16 || !d_x || !d_out_vals || !d_out_ids || !wb ||
+        V <= 0 || D <= 0 || (D % 32) != 0 || M <= 0 || M > wb->M_cap || K <= 0 || K > 64) {
+        return cudaErrorInvalidValue;
+    }
     const int rows_per_blk = 32; // 8 warps * 4 rows
     const int num_blocks = (V + rows_per_blk - 1) / rows_per_blk;
-    const size_t smem = (size_t) D * sizeof(float);
+    const size_t row_smem = (size_t) D * sizeof(float);
 
     if (K == 1) {
-        dim3 grid(num_blocks, M);
-        e4h::k_bf16_exact_block_reduce_k1<<<grid, 256, smem, stream>>>(
-            d_w_bf16, d_x, V, D, M, wb->d_block_top, nullptr
-        );
+        if (M == 1 || row_smem * 2 > 45056) {
+            dim3 grid(num_blocks, M);
+            e4h::k_bf16_exact_block_reduce_k1<<<grid, 256, row_smem, stream>>>(
+                d_w_bf16, d_x, V, D, M, wb->d_block_top, nullptr
+            );
+        } else {
+            // Batch-optimized same-contract baseline: reads BF16 weights ONCE per tile (0-ULP identical!)
+            const int max_m_tile = (row_smem * 4 <= 45056) ? 4 : 2;
+            for (int m0 = 0; m0 < M; m0 += max_m_tile) {
+                const int mc = (M - m0 < max_m_tile) ? (M - m0) : max_m_tile;
+                if (mc == 1) {
+                    dim3 grid(num_blocks, 1);
+                    e4h::k_bf16_exact_block_reduce_k1<<<grid, 256, row_smem, stream>>>(
+                        d_w_bf16, d_x + (size_t) m0 * D, V, D, 1,
+                        wb->d_block_top + (size_t) m0 * num_blocks, nullptr
+                    );
+                } else if (mc <= 2) {
+                    e4h::k_bf16_exact_block_reduce_k1_batched<2><<<num_blocks, 256, 2 * row_smem, stream>>>(
+                        d_w_bf16, d_x + (size_t) m0 * D, V, D, mc,
+                        wb->d_block_top + (size_t) m0 * num_blocks
+                    );
+                } else {
+                    e4h::k_bf16_exact_block_reduce_k1_batched<4><<<num_blocks, 256, 4 * row_smem, stream>>>(
+                        d_w_bf16, d_x + (size_t) m0 * D, V, D, mc,
+                        wb->d_block_top + (size_t) m0 * num_blocks
+                    );
+                }
+            }
+        }
         e4h::k_bf16_exact_finish_k1<<<M, 256, 0, stream>>>(
             d_w_bf16, d_x, wb->d_block_top, num_blocks, D, M, d_out_vals, d_out_ids, nullptr
         );
     } else {
         dim3 grid(num_blocks, M);
-        e4h::k_bf16_exact_full_logits<<<grid, 256, smem, stream>>>(
+        e4h::k_bf16_exact_full_logits<<<grid, 256, row_smem, stream>>>(
             d_w_bf16, d_x, V, D, M, wb->d_u_buf, nullptr
         );
         e4h::k_logits_topk<<<M, 256, 0, stream>>>(
@@ -810,12 +961,10 @@ cudaError_t e4h_bf16_cublas_baseline(cublasHandle_t handle, const __nv_bfloat16*
                                      int32_t M, int32_t K, float* d_out_vals, int32_t* d_out_ids,
                                      e4h_work_buffer_t* wb, cudaStream_t stream) {
     if (!handle || !d_w_bf16 || !d_x_bf16 || !wb) return cudaErrorInvalidValue;
-    cudaError_t err = e4h_work_buffer_ensure_cublas(wb);
-    if (err != cudaSuccess) return err;
+    E4H_CUDA_CHECK_RET(e4h_work_buffer_ensure_cublas(wb));
 
-    cublasSetStream(handle, stream);
+    if (cublasSetStream(handle, stream) != CUBLAS_STATUS_SUCCESS) return cudaErrorUnknown;
     const float alpha = 1.0f, beta = 0.0f;
-    // Row-major C[M, V] = X[M, D] * W[V, D]^T  <=>  Col-major C^T[V, M] = W^T[V, D]^T * X^T[D, M]
     cublasStatus_t st = cublasGemmEx(
         handle,
         CUBLAS_OP_T, CUBLAS_OP_N,
@@ -845,19 +994,22 @@ cudaError_t e4h_bf16_q4_forward(const e4h_bf16_q4_weights_t* w, const float* d_x
         w->V > wb->V_cap || w->D > wb->D_cap || w->D > 8192 || K > w->V || wb->max_cand > wb->V_cap) {
         return cudaErrorInvalidValue;
     }
+    // Dispatch hygiene: E4H_Q4_FP32 is implemented for M == 1 only; never silently fall back to DP4A!
+    if (mode == E4H_Q4_FP32 && M != 1) {
+        return cudaErrorInvalidValue;
+    }
     const int32_t V = w->V;
     const int32_t D = w->D;
 
-    // Non-finite / out-of-domain weight guard: deterministic exact path + explicit int32 fallback=1
     if (w->has_nonfinite) {
         if (d_out_survivors) e4h::k_fill_i32<<<(M + 31) / 32, 32, 0, stream>>>(d_out_survivors, -1, M);
         if (d_out_fallbacks) e4h::k_fill_i32<<<(M + 31) / 32, 32, 0, stream>>>(d_out_fallbacks,  1, M);
+        E4H_CUDA_CHECK_RET(cudaGetLastError());
         return e4h_bf16_exact_baseline(w->d_w_bf16, d_x, V, D, M, K, d_out_vals, d_out_ids, wb, stream);
     }
 
-    // Clear per-call counters
-    cudaMemsetAsync(wb->d_cand_counts, 0, (size_t) M * sizeof(int32_t), stream);
-    cudaMemsetAsync(wb->d_overflow,    0, (size_t) M * sizeof(int32_t), stream);
+    E4H_CUDA_CHECK_RET(cudaMemsetAsync(wb->d_cand_counts, 0, (size_t) M * sizeof(int32_t), stream));
+    E4H_CUDA_CHECK_RET(cudaMemsetAsync(wb->d_overflow,    0, (size_t) M * sizeof(int32_t), stream));
 
     // Stage 0: Activation norms, Q8_1 quantization, and non-finite/no-overflow domain detection
     e4h::k_prep_activations<<<M, 256, 0, stream>>>(
@@ -866,19 +1018,19 @@ cudaError_t e4h_bf16_q4_forward(const e4h_bf16_q4_weights_t* w, const float* d_x
         wb->d_xq, wb->d_xd, wb->d_xs, wb->d_x_nonfinite
     );
 
-    // Stage 1: Q4_0(g=32) screening (SMEM-safe batch tiling <= 44 KiB)
-    const int rows_per_cta = 128; // 32 row-groups * 4 unroll
+    // Stage 1: Group-32 4-bit screening (SMEM-safe batch tiling <= 44 KiB)
+    const int rows_per_cta = 128;
     const int num_blocks   = (V + rows_per_cta - 1) / rows_per_cta;
     const int nb           = D / 32;
     const size_t row_smem  = (size_t) D + (size_t) nb * (sizeof(float) + sizeof(int32_t));
     const int max_m_tile   = (row_smem * 8 <= 45056) ? 8 : ((row_smem * 4 <= 45056) ? 4 : 1);
 
-    if (mode == E4H_Q4_FP32 && M == 1) {
+    if (mode == E4H_Q4_FP32) {
         const size_t smem = (size_t) D * sizeof(float);
-        e4h::k_q4_screen_fp32_m1<<<num_blocks, 256, smem, stream>>>(
+        e4h::k_q4_screen_fp32_m1<false><<<num_blocks, 256, smem, stream>>>(
             w->d_q4_nibbles, w->d_q4_scales, w->d_r_tilde,
             d_x, wb->d_h_norm, V, D, use_exact_leader,
-            wb->d_u_buf, wb->d_block_top, wb->d_block_lb
+            wb->d_u_buf, nullptr, wb->d_block_top, wb->d_block_lb
         );
     } else {
         for (int m0 = 0; m0 < M; m0 += max_m_tile) {
@@ -886,12 +1038,13 @@ cudaError_t e4h_bf16_q4_forward(const e4h_bf16_q4_weights_t* w, const float* d_x
             auto launch_dp4a = [&](auto m_tag) {
                 constexpr int MF = decltype(m_tag)::value;
                 const size_t smem = (size_t) MF * row_smem;
-                e4h::k_q4_screen_dp4a<MF><<<num_blocks, 256, smem, stream>>>(
+                e4h::k_q4_screen_dp4a<MF, false><<<num_blocks, 256, smem, stream>>>(
                     w->d_q4_nibbles, w->d_q4_scales, w->d_r_tilde, w->d_w_hat_norm,
                     wb->d_xq + (size_t) m0 * D, wb->d_xd + (size_t) m0 * nb, wb->d_xs + (size_t) m0 * nb,
                     wb->d_h_norm + m0, wb->d_h_err_norm + m0, wb->d_x_nonfinite + m0,
                     V, D, mc, use_exact_leader,
-                    wb->d_u_buf + (size_t) m0 * V, wb->d_block_top + (size_t) m0 * num_blocks,
+                    wb->d_u_buf + (size_t) m0 * V, nullptr,
+                    wb->d_block_top + (size_t) m0 * num_blocks,
                     wb->d_block_lb + (size_t) m0 * num_blocks
                 );
             };
@@ -901,13 +1054,13 @@ cudaError_t e4h_bf16_q4_forward(const e4h_bf16_q4_weights_t* w, const float* d_x
         }
     }
 
-    // Stage 1.5: Exact-Leader evaluation (Theorem 1: T = max(T_0, s_j)) -> sound threshold tau_m
+    // Stage 1.5: Exact-Leader evaluation -> sound threshold tau_m
     e4h::k_bf16_exact_leader_seed<<<M, 256, 0, stream>>>(
         w->d_w_bf16, d_x, wb->d_block_top, wb->d_block_lb, wb->d_x_nonfinite,
         num_blocks, D, M, K, use_exact_leader, wb->d_thresh, wb->d_overflow
     );
 
-    // Stage 2A: Warp-aggregated candidate filter
+    // Stage 2A: Race-free warp-aggregated candidate filter (overflow is strictly read-only)
     {
         const int fgrid = (V + 255) / 256;
         dim3 grid(fgrid > 256 ? 256 : fgrid, M);
@@ -917,7 +1070,7 @@ cudaError_t e4h_bf16_q4_forward(const e4h_bf16_q4_weights_t* w, const float* d_x
         );
     }
 
-    // Check overflow & record stats (device-only, zero host sync, supports arbitrary M)
+    // Post-filter finalize: marks overflow[m] = 1 for any count outside [K, max_cand]
     e4h::k_finalize_stats<<<(M + 31) / 32, 32, 0, stream>>>(
         wb->d_cand_counts, wb->d_overflow, M, K, wb->max_cand, d_out_survivors, d_out_fallbacks
     );
@@ -938,7 +1091,6 @@ cudaError_t e4h_bf16_q4_forward(const e4h_bf16_q4_weights_t* w, const float* d_x
     );
 
     // Stage 3: Zero-host-sync device fallback ONLY for rows where overflow[m] != 0
-    // Capped at 140 grid-stride CTAs so non-overflow rows exit in <2 us!
     const int fb_raw    = (V + 31) / 32;
     const int fb_blocks = fb_raw > 140 ? 140 : fb_raw;
     const size_t smem   = (size_t) D * sizeof(float);
@@ -961,6 +1113,85 @@ cudaError_t e4h_bf16_q4_forward(const e4h_bf16_q4_weights_t* w, const float* d_x
     }
 
     return cudaGetLastError();
+}
+
+cudaError_t e4h_bf16_q4_audit_bounds(const e4h_bf16_q4_weights_t* w, const float* d_x,
+                                     int32_t N_queries, e4h_q4_mode_t mode,
+                                     e4h_bounds_audit_t* out_audit,
+                                     e4h_work_buffer_t* wb, cudaStream_t stream) {
+    if (!w || !d_x || !out_audit || !wb || N_queries <= 0 || w->V > wb->V_cap || w->D > wb->D_cap) {
+        return cudaErrorInvalidValue;
+    }
+    e4h::audit_bounds_init(out_audit);
+    if (w->has_nonfinite) {
+        out_audit->fallback_queries = N_queries;
+        return cudaSuccess;
+    }
+
+    const int32_t V = w->V;
+    const int32_t D = w->D;
+    const int nb = D / 32;
+    const int num_blocks = (V + 127) / 128;
+    const int ref_blocks = (V + 31) / 32;
+    const size_t row_smem = (size_t) D + (size_t) nb * (sizeof(float) + sizeof(int32_t));
+
+    float *d_lb = nullptr, *d_ref = nullptr;
+    cudaError_t err = cudaMalloc(&d_lb, (size_t) V * sizeof(float));
+    if (err != cudaSuccess) return err;
+    err = cudaMalloc(&d_ref, (size_t) V * sizeof(float));
+    if (err != cudaSuccess) { cudaFree(d_lb); return err; }
+
+    std::vector<float> h_lb(V), h_ub(V), h_ref(V);
+    int32_t h_nf = 0;
+
+    for (int32_t q = 0; q < N_queries; ++q) {
+        const float* xq_ptr = d_x + (size_t) q * D;
+        e4h::k_prep_activations<<<1, 256, 0, stream>>>(
+            xq_ptr, nullptr, 1, D,
+            wb->d_h_norm, wb->d_h_norm_full, wb->d_h_err_norm, nullptr,
+            wb->d_xq, wb->d_xd, wb->d_xs, wb->d_x_nonfinite
+        );
+        err = cudaMemcpyAsync(&h_nf, wb->d_x_nonfinite, sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
+        if (err == cudaSuccess) err = cudaStreamSynchronize(stream);
+        if (err != cudaSuccess) { cudaFree(d_lb); cudaFree(d_ref); return err; }
+        if (h_nf != 0) {
+            out_audit->fallback_queries++;
+            continue;
+        }
+
+        if (mode == E4H_Q4_FP32) {
+            e4h::k_q4_screen_fp32_m1<true><<<num_blocks, 256, (size_t) D * sizeof(float), stream>>>(
+                w->d_q4_nibbles, w->d_q4_scales, w->d_r_tilde,
+                xq_ptr, wb->d_h_norm, V, D, 1,
+                wb->d_u_buf, d_lb, wb->d_block_top, wb->d_block_lb
+            );
+        } else {
+            e4h::k_q4_screen_dp4a<1, true><<<num_blocks, 256, row_smem, stream>>>(
+                w->d_q4_nibbles, w->d_q4_scales, w->d_r_tilde, w->d_w_hat_norm,
+                wb->d_xq, wb->d_xd, wb->d_xs,
+                wb->d_h_norm, wb->d_h_err_norm, wb->d_x_nonfinite,
+                V, D, 1, 1,
+                wb->d_u_buf, d_lb, wb->d_block_top, wb->d_block_lb
+            );
+        }
+
+        dim3 rgrid(ref_blocks, 1);
+        e4h::k_bf16_exact_full_logits<<<rgrid, 256, (size_t) D * sizeof(float), stream>>>(
+            w->d_w_bf16, xq_ptr, V, D, 1, d_ref, nullptr
+        );
+        err = cudaGetLastError();
+        if (err == cudaSuccess) err = cudaMemcpyAsync(h_lb.data(), d_lb, (size_t) V * 4, cudaMemcpyDeviceToHost, stream);
+        if (err == cudaSuccess) err = cudaMemcpyAsync(h_ub.data(), wb->d_u_buf, (size_t) V * 4, cudaMemcpyDeviceToHost, stream);
+        if (err == cudaSuccess) err = cudaMemcpyAsync(h_ref.data(), d_ref, (size_t) V * 4, cudaMemcpyDeviceToHost, stream);
+        if (err == cudaSuccess) err = cudaStreamSynchronize(stream);
+        if (err != cudaSuccess) { cudaFree(d_lb); cudaFree(d_ref); return err; }
+
+        e4h::audit_bounds_accum_query(out_audit, q, V, h_lb.data(), h_ub.data(), h_ref.data());
+    }
+
+    cudaFree(d_lb);
+    cudaFree(d_ref);
+    return cudaSuccess;
 }
 
 } // extern "C"

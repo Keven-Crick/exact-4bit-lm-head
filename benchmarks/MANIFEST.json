@@ -1,0 +1,57 @@
+{
+  "artifact": "exact-4bit-lm-head",
+  "version": "v3",
+  "date_utc": "2026-12-13",
+  "license": "Apache-2.0",
+  "compiler_flags": {
+    "gb10_sm121": "-O3 -std=c++17 -arch=sm_121 -ftz=false --fmad=true -Xcompiler -fPIC -lineinfo (CUDA 13.0)",
+    "rtx5070ti_sm120": "-O3 -std=c++17 -arch=sm_120 -ftz=false --fmad=true -Xcompiler -fPIC -lineinfo (CUDA 13.2)"
+  },
+  "lean_verification": {
+    "version": "4.36.0 (x86_64-unknown-linux-gnu, commit 611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9, Release)",
+    "file": "proofs/ExactLeader.lean",
+    "lines": 1455,
+    "theorems_audited": 41,
+    "sha256": "c20eefca32a23a20be2c5f7d85873cf355508d83bc551f27f70cdb9538e74e5b",
+    "verify_log": "proofs/verify.log"
+  },
+  "models": {
+    "Qwen4-35B-A3B-Heretic": {
+      "shape": [248320, 2048],
+      "bf16_lm_head_bytes": 1017118720,
+      "bf16_lm_head_sha256": "a29b3d574cd7253a4c0dee370b69f27ce6cfbed69bc537c6680423ed0e4d54e3",
+      "per_row_head_i8_bytes": 509552640,
+      "per_row_head_i8_sha256": "9a15060eb86b3c228595dddd2a1cdf59009e8af869d5339a28497d48dcb8bafb",
+      "x_bf16_roundtrip_exact_pct": 100.0,
+      "capture_method": "Exact 40-layer BF16 autoregressive greedy decode (PyTorch SDPA + disk-backed PLE embedding) on 16 independent unseen prompts (4 genres x 4 prompts x 32 steps = 512 decode states), plus 128-state technical prefill capture for Table 1 continuity."
+    },
+    "Inkling-2-Mini-Uncensored-Hermes": {
+      "shape": [200058, 2304],
+      "bf16_output_weight_bytes": 921867264,
+      "bf16_output_weight_sha256": "b79c4faf549b42e7e9a0f7e8b1777fbd5a3e422b9f9de969db302db7030cd115",
+      "x_bf16_roundtrip_exact_pct": 0.0,
+      "capture_method": "Exact autoregressive greedy decode via llama.cpp GPU inference (Inkling-2-Mini-UD-IQ4_XS.gguf, embeddings=true, pooling_type=NONE) feeding exact BF16 output.weight argmax tokens back at every step across 16 independent unseen prompts (4 genres x 4 prompts x 32 steps = 512 decode states), plus 128-state original capture for Table 1 continuity."
+    }
+  },
+  "unseen_prompt_suite": {
+    "file": "benchmarks/unseen_prompts.json",
+    "n_prompts": 16,
+    "genres": ["code", "math", "prose", "json"],
+    "prompts_per_genre": 4,
+    "decode_steps_per_prompt": 32,
+    "total_unseen_tokens_per_model": 512,
+    "stratified_128_indices_per_prompt": [0, 4, 8, 12, 16, 20, 24, 28],
+    "peel_holdout_split": "calibration [0, 64), evaluation [64, 128) (identical slice across Peel-0, Peel-32, Peel-64)"
+  },
+  "random_seeds": {
+    "redistributable_fixture": 20261213,
+    "specpilot_3way_schedule_base": 20261213,
+    "bootstrap_ci": 42,
+    "cuda_unit_tests": [12345, 67890, 13579, 54321, 99991]
+  },
+  "redistributable_fixture": {
+    "manifest": "tests/fixture/manifest.json",
+    "shape": [4096, 256],
+    "n_queries": 32
+  }
+}

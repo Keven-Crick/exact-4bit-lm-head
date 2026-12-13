@@ -1,0 +1,21 @@
+{
+  "gpu": "NVIDIA GB10", "sm": "sm_121",
+  "build_flags": "-O3 -std=c++17 -arch=sm_121 -ftz=false --fmad=true -Xcompiler -fPIC -lineinfo", "nvcc_version": 13000,
+  "model": "Inkling-2-Mini", "path": "bf16", "variant": "q4_g32_absmax7_fp32", "dispatch_mode": "k_q4_screen_fp32_m1",
+  "V": 200058, "V_full": 200058, "D": 2304, "M": 1, "K": 1, "peel_k": 0,
+  "pairs": 24, "warmup": 5, "flush_l2_mb": 0, "max_cand": 16384, "slice_policy": "full_vocab",
+  "eval_range": [0, 128], "calib_count": 0, "eval_tokens": 128,
+  "x_bf16_roundtrip": {"exact_pct": 0.0010, "max_abs_diff": 0.188598633},
+  "memory_bytes": {"base_weights": 921867264, "persistent_overhead": 260875632, "persistent_overhead_pct": 28.2986, "temp_packing": 4, "workspace": 2835314},
+  "baseline_custom_ms": {"p50": 3.9444, "p25": 3.8930, "p75": 4.0092, "p95": 4.1266, "bw_gbs": 233.71},
+  "baseline_cublas_ms": {"p50": 4.4046, "p25": 4.2938, "p75": 4.6989, "p95": 4.8150, "bw_gbs": 209.30},
+  "ours_ms": {"p50": 1.3530, "p25": 1.3249, "p75": 1.4198, "p95": 1.5281, "eff_bw_gbs": 681.34},
+  "speedup_vs_custom": 2.9153,
+  "speedup_vs_cublas": 3.2553,
+  "survivors_nonfallback": {"n": 128, "p50": 2.0, "p50_pct": 0.0010, "p90": 54.7, "p99": 393.2, "max": 1070.0},
+  "fallbacks": 0,
+  "bit_exact_mismatches": 0,
+  "cublas_id_mismatches": 0,
+  "cublas_diff_details": [],
+  "pair_timings": [{"r":0,"b":0,"perm":0,"cust":3.8202,"ours":1.3189,"cub":4.2950},{"r":1,"b":5,"perm":1,"cust":3.9314,"ours":1.3080,"cub":4.3494},{"r":2,"b":10,"perm":2,"cust":3.8146,"ours":1.3334,"cub":4.1783},{"r":3,"b":16,"perm":3,"cust":3.8956,"ours":1.3254,"cub":4.3910},{"r":4,"b":21,"perm":4,"cust":3.8270,"ours":1.4036,"cub":4.3876},{"r":5,"b":26,"perm":5,"cust":3.9305,"ours":1.3130,"cub":4.1861},{"r":6,"b":32,"perm":0,"cust":3.8852,"ours":1.3153,"cub":4.3350},{"r":7,"b":37,"perm":1,"cust":3.9440,"ours":1.3213,"cub":4.2182},{"r":8,"b":42,"perm":2,"cust":3.9449,"ours":1.3235,"cub":4.1885},{"r":9,"b":48,"perm":3,"cust":3.9655,"ours":1.3937,"cub":4.2306},{"r":10,"b":53,"perm":4,"cust":3.9686,"ours":1.3326,"cub":4.7207},{"r":11,"b":58,"perm":5,"cust":3.9976,"ours":1.5524,"cub":4.5658},{"r":12,"b":64,"perm":0,"cust":3.8672,"ours":1.3478,"cub":4.2900},{"r":13,"b":69,"perm":1,"cust":4.0434,"ours":1.3845,"cub":4.7306},{"r":14,"b":74,"perm":2,"cust":4.0598,"ours":1.3582,"cub":4.6988},{"r":15,"b":80,"perm":3,"cust":3.9403,"ours":1.4271,"cub":4.4181},{"r":16,"b":85,"perm":4,"cust":4.1124,"ours":1.3448,"cub":4.6417},{"r":17,"b":90,"perm":5,"cust":3.9008,"ours":1.3411,"cub":4.3024},{"r":18,"b":96,"perm":0,"cust":3.8741,"ours":1.4136,"cub":4.6995},{"r":19,"b":101,"perm":1,"cust":3.9978,"ours":1.4173,"cub":4.5605},{"r":20,"b":106,"perm":2,"cust":4.1291,"ours":1.5022,"cub":4.6803},{"r":21,"b":112,"perm":3,"cust":4.1427,"ours":1.5311,"cub":4.8150},{"r":22,"b":117,"perm":4,"cust":3.9973,"ours":1.4814,"cub":4.8360},{"r":23,"b":122,"perm":5,"cust":4.0621,"ours":1.5110,"cub":4.8150}]
+}

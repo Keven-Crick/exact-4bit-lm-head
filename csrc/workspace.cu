@@ -1,12 +1,69 @@
 // Copyright 2026 Keven Crick
 // Licensed under the Apache License, Version 2.0.
 //
-// workspace.cu: Per-call work buffer lifecycle (zero shared mutable state in weight structs).
+// workspace.cu: Per-call work buffer lifecycle & build metadata (zero shared mutable state in weight structs).
 
 #include "exact_4bit_head.h"
 #include <string.h>
 
+#ifndef E4H_BUILD_FLAGS_STR
+#define E4H_BUILD_FLAGS_STR "-O3 -std=c++17 -ftz=false --fmad=true"
+#endif
+
 extern "C" {
+
+const char* e4h_build_flags(void) {
+    return E4H_BUILD_FLAGS_STR;
+}
+
+int32_t e4h_cuda_compiler_version(void) {
+#if defined(__CUDACC_VER_MAJOR__) && defined(__CUDACC_VER_MINOR__)
+    return __CUDACC_VER_MAJOR__ * 1000 + __CUDACC_VER_MINOR__ * 10;
+#else
+    return CUDART_VERSION;
+#endif
+}
+
+size_t e4h_work_buffer_bytes(const e4h_work_buffer_t* wb) {
+    if (!wb || wb->V_cap <= 0 || wb->D_cap <= 0 || wb->M_cap <= 0 || wb->max_cand <= 0) return 0;
+    const size_t M = (size_t) wb->M_cap;
+    const size_t V = (size_t) wb->V_cap;
+    const size_t D = (size_t) wb->D_cap;
+    const size_t nb = D / 32;
+    const size_t max_blocks = (V + 31) / 32;
+    const size_t mc = (size_t) wb->max_cand;
+
+    size_t tot = 0;
+    tot += M * V * sizeof(float);           // d_u_buf
+    tot += M * sizeof(float) * 3;           // d_h_norm, d_h_norm_full, d_h_err_norm
+    tot += M * nb * sizeof(float);          // d_h_block_l1
+    tot += M * D * sizeof(int8_t);          // d_xq
+    tot += M * nb * sizeof(float);          // d_xd
+    tot += M * nb * sizeof(int32_t);        // d_xs
+    tot += M * sizeof(int32_t);             // d_x_nonfinite
+    tot += M * max_blocks * sizeof(uint64_t) * 2; // d_block_top, d_block_lb
+    tot += M * 64 * sizeof(int32_t);        // d_leader_ids
+    tot += M * sizeof(float);               // d_thresh
+    tot += M * mc * sizeof(int32_t);        // d_cand_ids
+    tot += M * sizeof(int32_t) * 2;         // d_cand_counts, d_overflow
+    tot += mc * sizeof(int32_t);            // d_union_ids
+    tot += sizeof(int32_t);                 // d_union_count
+    tot += V * sizeof(uint8_t);             // d_union_seen
+    if (wb->cublas_allocated) {
+        tot += M * V * (sizeof(float) + sizeof(int32_t));
+    }
+    return tot;
+}
+
+cudaError_t e4h_work_buffer_read_raw_counts(const e4h_work_buffer_t* wb, int32_t M,
+                                            int32_t* h_counts, cudaStream_t stream) {
+    if (!wb || !h_counts || M <= 0 || M > wb->M_cap) return cudaErrorInvalidValue;
+    cudaError_t err = cudaMemcpyAsync(h_counts, wb->d_cand_counts,
+                                      (size_t) M * sizeof(int32_t),
+                                      cudaMemcpyDeviceToHost, stream);
+    if (err != cudaSuccess) return err;
+    return cudaStreamSynchronize(stream);
+}
 
 cudaError_t e4h_work_buffer_create(e4h_work_buffer_t* wb, int32_t V_cap, int32_t D_cap,
                                    int32_t M_cap, int32_t max_cand) {

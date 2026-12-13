@@ -1,11 +1,11 @@
 === Verification Timestamp (UTC) ===
-2026-12-13T09:46:26Z
+2026-12-13T22:32:41Z
 === Lean Version ===
 Lean (version 4.36.0, x86_64-unknown-linux-gnu, commit 611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9, Release)
 === File Checksum & Size ===
-ffc45a0ad0a1b4281bf8c52ecf426c9af777e0004e2687c1c9a4fc4159171999  ExactLeader.lean
+c20eefca32a23a20be2c5f7d85873cf355508d83bc551f27f70cdb9538e74e5b  ExactLeader.lean
 1455 ExactLeader.lean
-=== Hygiene Check (sorry / axiom / admit / unsafe / implemented_by) ===
+=== Hygiene Check (sorry / axiom / admit / unsafe / implemented_by / native_decide) ===
 CLEAN: zero occurrences in code
 === Command: lean ExactLeader.lean ===
 'ExactLeader.theorem1_threshold_safe' depends on axioms: [propext, Quot.sound]

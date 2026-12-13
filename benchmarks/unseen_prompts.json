@@ -1,0 +1,87 @@
+{
+  "version": "v3",
+  "description": "16 independent unseen prompts spanning 4 genres (code, math, prose, json), strictly disjoint from the original 128-state technical capture.",
+  "decode_tokens_per_prompt": 32,
+  "prompts": [
+    {
+      "id": "code_0",
+      "genre": "code",
+      "text": "Write a complete, idiomatic CUDA C++ device function that performs a deterministic warp-level argmax reduction over float scores with lowest-lane tie-breaking using __shfl_down_sync, followed by a brief complexity analysis:\n\n```cpp\n"
+    },
+    {
+      "id": "code_1",
+      "genre": "code",
+      "text": "Implement a thread-safe LRU cache in Python using collections.OrderedDict and threading.RLock with get, put, and stats methods, then write three short unit tests:\n\n```python\n"
+    },
+    {
+      "id": "code_2",
+      "genre": "code",
+      "text": "Write a single-producer single-consumer lock-free ring buffer in Rust using std::sync::atomic::AtomicUsize with Acquire/Release memory orderings:\n\n```rust\n"
+    },
+    {
+      "id": "code_3",
+      "genre": "code",
+      "text": "Given a PostgreSQL table telemetry(host_id INT, ts TIMESTAMPTZ, latency_ms DOUBLE PRECISION), write an optimized SQL query using window functions to compute rolling 5-minute p95 and median latency per host:\n\n```sql\n"
+    },
+    {
+      "id": "math_0",
+      "genre": "math",
+      "text": "Prove the discrete Cauchy-Schwarz inequality (sum_{i=1}^n a_i b_i)^2 <= (sum_{i=1}^n a_i^2)(sum_{i=1}^n b_i^2) for real numbers, and characterize the exact equality condition step by step.\n\nProof:\n"
+    },
+    {
+      "id": "math_1",
+      "genre": "math",
+      "text": "State Weyl's eigenvalue perturbation inequality for symmetric n x n real matrices A and A + E, and derive an explicit upper bound on |lambda_k(A + E) - lambda_k(A)| in terms of the Frobenius norm of E.\n\nDerivation:\n"
+    },
+    {
+      "id": "math_2",
+      "genre": "math",
+      "text": "Using ordinary generating functions, derive the closed-form formula for the n-th Catalan number C_n = (1 / (n + 1)) * binom(2n, n) starting from the recurrence C_{n+1} = sum_{k=0}^n C_k C_{n-k}.\n\nSolution:\n"
+    },
+    {
+      "id": "math_3",
+      "genre": "math",
+      "text": "Solve the system of linear congruences x === 2 (mod 5), x === 3 (mod 7), and x === 4 (mod 11) via the Chinese Remainder Theorem, verifying every modular inverse explicitly.\n\nStep 1:\n"
+    },
+    {
+      "id": "prose_0",
+      "genre": "prose",
+      "text": "Explain how the laying of the 1866 transatlantic submarine telegraph cable overcame insulation degradation, signal dispersion, and shipboard tension control to establish reliable intercontinental communication.\n\n"
+    },
+    {
+      "id": "prose_1",
+      "genre": "prose",
+      "text": "Describe the architectural differences between legacy SATA AHCI command queues and modern NVMe submission/completion ring queues, focusing on interrupt coalescing, core affinity, and tail latency.\n\n"
+    },
+    {
+      "id": "prose_2",
+      "genre": "prose",
+      "text": "Summarize how chemosynthetic microbial communities around deep-sea hydrothermal vents convert dissolved hydrogen sulfide into primary biomass without sunlight, sustaining specialized macrofauna.\n\n"
+    },
+    {
+      "id": "prose_3",
+      "genre": "prose",
+      "text": "Write the opening paragraphs of a literary short story set at a high-altitude radio observatory on the night a decades-long calibration drift finally reveals an unexpected astronomical pattern.\n\n"
+    },
+    {
+      "id": "json_0",
+      "genre": "json",
+      "text": "Return ONLY a valid JSON object (no markdown fences) describing a GPU node telemetry snapshot with keys host, arch, clocks_mhz, temperature_c, memory_mib, and active_jobs (an array of 2 job objects):\n{"
+    },
+    {
+      "id": "json_1",
+      "genre": "json",
+      "text": "Return ONLY a valid JSON object (no markdown fences) representing a dependency resolution plan with keys package, version, resolved_graph (array of 3 nodes with name, sha256_prefix, and deps), and status:\n{"
+    },
+    {
+      "id": "json_2",
+      "genre": "json",
+      "text": "Return ONLY a valid JSON object (no markdown fences) specifying a distributed key-value shard topology with keys cluster_id, replication_factor, shards (array of 3 objects with id, key_range, primary, replicas), and failover_timeout_ms:\n{"
+    },
+    {
+      "id": "json_3",
+      "genre": "json",
+      "text": "Return ONLY a valid JSON object (no markdown fences) containing a ledger reconciliation report with keys batch_id, currency, entries (array of 3 debit/credit items), total_debits, total_credits, and balanced:\n{"
+    }
+  ]
+}

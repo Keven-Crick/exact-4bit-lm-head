@@ -7,8 +7,9 @@
 // 1. Zero mutable state in packed weight structs: all scratch lives in a caller-owned
 //    per-call e4h_work_buffer_t, guaranteeing thread- and stream-safety across concurrent contexts.
 // 2. Zero full-vocabulary [M, V] logit writes on the screened fast path.
-// 3. Deterministic lowest-index tie-breaking under IEEE-754 ordering, with sound fallback
-//    on non-finite inputs, non-finite weight scales, or candidate-buffer overflow.
+// 3. Deterministic lowest-index tie-breaking under IEEE-754 ordering, with race-free read-only
+//    overflow guarding during multi-block candidate filtering and sound fallback on non-finite
+//    inputs, out-of-domain magnitudes, non-finite weight scales, or candidate-buffer overflow.
 
 #pragma once
 
@@ -22,16 +23,45 @@
 extern "C" {
 #endif
 
-// Screening kernel variants
+// Screening kernel activation precision modes
 typedef enum {
     E4H_Q4_DP4A = 0,  // Stage 1 uses Q8_1(g=32) quantized x + __dp4a with sound x-error term
-    E4H_Q4_FP32 = 1   // Stage 1 uses FP32 x directly (zero x-quantization error)
+    E4H_Q4_FP32 = 1   // Stage 1 uses FP32 x directly (zero x-quantization error; M == 1 only)
 } e4h_q4_mode_t;
 
+// Group-32 4-bit proxy encoder variants for Path 1 (both share identical Q4_0-style nibble layout)
 typedef enum {
-    E4H_RAD_CS = 0,           // Tighter FP64-derived per-row Euclidean residual norm (+0.19% meta)
-    E4H_RAD_L1_ZERO_META = 1  // Strictly 0 extra metadata bytes via block-wise L1 residual bound
+    E4H_ENC_ABSMAX_DIV7 = 0, // Group-32 symmetric INT4 proxy: d = fp16(max|w|/7), q in [-8, 7]
+    E4H_ENC_GGML_Q4_0   = 1  // ggml reference Q4_0 encoder: d = fp16(signed_max_abs / -8.0f), u = clamp(trunc(w/d+8.5),0,15)
+} e4h_q4_encoder_t;
+
+// Path 2 radius modes (both share 0.00% extra weight-plane bytes: 16B hi + 2B fp16 scale + 16B lo = 34B/blk;
+// total persistent packing allocates 8V norm bytes (+0.33%-0.37%), of which L1 mode reads only w_hat_norm (+0.16%-0.18%))
+typedef enum {
+    E4H_RAD_CS             = 0, // Tighter FP64-derived per-row Euclidean residual norm r_tilde + w_hat_norm
+    E4H_RAD_L1_NO_RES_NORM = 1  // Block-wise L1 residual bound (skips r_tilde reads; still reads w_hat_norm for DP4A x-error)
 } e4h_rad_mode_t;
+
+// Backwards-compatible alias for earlier callers
+#ifndef E4H_RAD_L1_ZERO_META
+#define E4H_RAD_L1_ZERO_META E4H_RAD_L1_NO_RES_NORM
+#endif
+
+// Live CUDA actual-bounds audit summary (compares actual GPU Stage-1 L_i, U_i against exact dense CUDA kernel)
+typedef struct {
+    int64_t total_rows_checked;
+    int64_t violations_lower;     // rows where finite GPU L_i > exact CUDA s_i
+    int64_t violations_upper;     // rows where finite GPU U_i < exact CUDA s_i
+    int64_t fallback_queries;     // queries flagged nonfinite / out-of-domain by Stage 0 or pack
+    double  min_lower_slack;      // min(s_i - L_i) across all checked finite rows
+    double  min_upper_slack;      // min(U_i - s_i) across all checked finite rows
+    double  min_rel_lower_slack;  // min((s_i - L_i) / max(U_i - L_i, 1e-30))
+    double  min_rel_upper_slack;  // min((U_i - s_i) / max(U_i - L_i, 1e-30))
+    int32_t min_lower_query_id;
+    int32_t min_lower_row_id;
+    int32_t min_upper_query_id;
+    int32_t min_upper_row_id;
+} e4h_bounds_audit_t;
 
 // Caller-owned per-call workspace (reusable across calls on a single stream; no shared weight races).
 typedef struct {
@@ -40,29 +70,29 @@ typedef struct {
     int32_t M_cap;
     int32_t max_cand;
 
-    float*    d_u_buf;         // [M_cap, V_cap] Stage-1 upper bounds (L2-resident for B=1)
+    float*    d_u_buf;         // [M_cap, V_cap] Stage-1 upper bounds (4*M_cap*V_cap bytes)
     float*    d_h_norm;        // [M_cap] sound upper bound on ||x||_2 (or ||x_R||_2 when peeled)
     float*    d_h_norm_full;   // [M_cap] sound upper bound on full ||x||_2 (for full-domain FP32 slack)
     float*    d_h_err_norm;    // [M_cap] sound upper bound on ||x - x_hat||_2 for Q8_1 dp4a
-    float*    d_h_block_l1;    // [M_cap, D_cap/32] per-block L1 norm of x for zero-meta Q8_0 L1 bound
+    float*    d_h_block_l1;    // [M_cap, D_cap/32] per-block L1 norm of x for Q8_0 L1 bound
     int8_t*   d_xq;            // [M_cap, D_cap] Q8_1 quantized x codes
     float*    d_xd;            // [M_cap, D_cap/32] Q8_1 block scales
     int32_t*  d_xs;            // [M_cap, D_cap/32] Q8_1 block sums (for unsigned nibble offset)
-    int32_t*  d_x_nonfinite;   // [M_cap] non-finite flag per batch row
+    int32_t*  d_x_nonfinite;   // [M_cap] non-finite / out-of-domain flag per batch row
 
-    // Leader tracking & thresholds (packed uint64 order keys for atomic/block reductions)
+    // Leader tracking & thresholds (packed uint64 order keys for block reductions)
     uint64_t* d_block_top;     // [M_cap, max_blocks] per-CTA best (mid, id)
     uint64_t* d_block_lb;      // [M_cap, max_blocks] per-CTA best lower bound L_i for safe T = max(T_0, s_j)
-    int32_t*  d_leader_ids;    // [M_cap, 64] top-K midpoint leaders (or max-lb seed)
+    int32_t*  d_leader_ids;    // [M_cap, 64] top-K midpoint leaders
     float*    d_thresh;        // [M_cap] sound pruning threshold tau_i
 
     // Candidate lists & overflow guards
     int32_t*  d_cand_ids;      // [M_cap, max_cand]
-    int32_t*  d_cand_counts;   // [M_cap]
-    int32_t*  d_overflow;      // [M_cap]
-    int32_t*  d_union_ids;     // [max_cand] union candidate list for M > 1 batch screen
+    int32_t*  d_cand_counts;   // [M_cap] exact pre-fallback survivor count per row
+    int32_t*  d_overflow;      // [M_cap] 1 if fallback triggered, 0 otherwise
+    int32_t*  d_union_ids;     // [max_cand] reserved for optional union batching
     int32_t*  d_union_count;   // [1]
-    uint8_t*  d_union_seen;    // [V_cap] byte bitmap for deduplicating union survivors
+    uint8_t*  d_union_seen;    // [V_cap]
 
     // Scratch for cuBLAS baselines (allocated lazily only when cuBLAS baseline is called)
     float*    d_cublas_logits; // [M_cap, V_cap]
@@ -70,31 +100,46 @@ typedef struct {
     int32_t   cublas_allocated;
 } e4h_work_buffer_t;
 
-// Path 1: BF16 weights + Q4_0(g=32) screening proxy
+// Path 1: BF16 weights + group-32 symmetric INT4 screening proxy (Q4_0-style layout)
 typedef struct {
     int32_t        V;
     int32_t        D;
+    e4h_q4_encoder_t encoder;        // E4H_ENC_ABSMAX_DIV7 or E4H_ENC_GGML_Q4_0
     const __nv_bfloat16* d_w_bf16;   // [V, D] original exact BF16 weights (not owned)
     uint8_t*       d_q4_nibbles;     // [V, D/2] packed 4-bit unsigned nibbles (q + 8), 2 per byte
     __half*        d_q4_scales;      // [V, D/32] fp16 group scales
     float*         d_r_tilde;        // [V] sound Higham-inflated Euclidean residual radius
     float*         d_w_hat_norm;     // [V] sound upper bound on ||w_hat||_2 for dp4a x-error
-    int32_t        has_nonfinite;    // 1 if any weight or scale is non-finite -> exact fallback
+    int32_t        has_nonfinite;    // 1 if any weight or scale is non-finite/OOD -> exact fallback
 } e4h_bf16_q4_weights_t;
 
-// Path 2: Q8_0(g=32) lossless 4+4 nibble-split (0 extra weight bytes: 16B hi + 2B d + 16B lo = 34B/blk)
+// Matched SpecPilot-style INT8 certified screening proxy for BF16 weights (per-row symmetric INT8)
+typedef struct {
+    int32_t        V;
+    int32_t        D;
+    const __nv_bfloat16* d_w_bf16;   // [V, D] original exact BF16 weights (not owned)
+    int8_t*        d_i8_codes;       // [V, D] per-row symmetric INT8 codes in [-127, 127]
+    float*         d_i8_scales;      // [V] per-row fp32 scales (amax / 127)
+    float*         d_r_tilde;        // [V] sound Higham-inflated Euclidean residual radius
+    float*         d_w_hat_norm;     // [V] sound upper bound on ||w_hat||_2 for dp4a x-error
+    int32_t        has_nonfinite;    // 1 if any weight or scale is non-finite/OOD -> exact fallback
+} e4h_bf16_i8_weights_t;
+
+// Path 2: Q8_0(g=32) lossless 4+4 nibble-split (0.00% extra weight-plane bytes: 16B hi + 2B d + 16B lo = 34B/blk)
 typedef struct {
     int32_t  V;
     int32_t  D;
     uint8_t* d_hi;              // [V, D/2] Plane A high nibbles
     __half*  d_scales;          // [V, D/32] Plane A fp16 group scales
     uint8_t* d_lo;              // [V, D/2] Plane B low nibbles (untouched on Stage 1)
-    float*   d_r_tilde;         // [V] optional CS radius (+0.19%); unused in E4H_RAD_L1_ZERO_META
-    float*   d_w_hat_norm;      // [V] sound upper bound on ||w_hat||_2
-    int32_t  has_nonfinite;     // 1 if any fp16 scale is non-finite -> exact fallback
+    float*   d_r_tilde;         // [V] CS residual norm (+0.18-0.19%); skipped in E4H_RAD_L1_NO_RES_NORM
+    float*   d_w_hat_norm;      // [V] sound upper bound on ||w_hat||_2 (+0.16-0.18%; used by both modes)
+    int32_t  has_nonfinite;     // 1 if any fp16 scale is non-finite/OOD -> exact fallback
 } e4h_q8_nibble_weights_t;
 
 // Path 3: Per-Row INT8 lossless 4+4 nibble-split + Persistent Outlier-Channel Peeling (Peel-k)
+// Persistent overhead over V*(D+4): (k/2)*V peel_lo + 12*V norms + D mask + 4*k idx = (k/2 + 12)*V + D + 4*k bytes.
+// For Peel-64: 44*V + D + 256 bytes (2.1447% Qwen4 248K x 2048; 1.9070% Inkling 200K x 2304).
 typedef struct {
     int32_t   V;
     int32_t   D;
@@ -111,15 +156,25 @@ typedef struct {
     int32_t   has_nonfinite;    // 1 if any row scale is non-finite or exceeds no-overflow domain -> exact fallback
 } e4h_i8_peel_weights_t;
 
-// Workspace lifecycle
+// Build metadata
+const char* e4h_build_flags(void);
+int32_t     e4h_cuda_compiler_version(void);
+
+// Workspace lifecycle & inspection
 cudaError_t e4h_work_buffer_create(e4h_work_buffer_t* wb, int32_t V_cap, int32_t D_cap,
                                    int32_t M_cap, int32_t max_cand);
 cudaError_t e4h_work_buffer_ensure_cublas(e4h_work_buffer_t* wb);
+size_t      e4h_work_buffer_bytes(const e4h_work_buffer_t* wb);
+cudaError_t e4h_work_buffer_read_raw_counts(const e4h_work_buffer_t* wb, int32_t M,
+                                            int32_t* h_counts, cudaStream_t stream);
 void        e4h_work_buffer_destroy(e4h_work_buffer_t* wb);
 
-// Path 1 API (BF16 -> Q4_0(g=32) + exact_leader)
+// Path 1 API (BF16 -> group-32 symmetric INT4 proxy + exact_leader)
 cudaError_t e4h_pack_bf16_q4(const __nv_bfloat16* d_w_bf16, int32_t V, int32_t D,
                              e4h_bf16_q4_weights_t* out_w, cudaStream_t stream);
+cudaError_t e4h_pack_bf16_q4_ex(const __nv_bfloat16* d_w_bf16, int32_t V, int32_t D,
+                                e4h_q4_encoder_t encoder,
+                                e4h_bf16_q4_weights_t* out_w, cudaStream_t stream);
 void        e4h_free_bf16_q4(e4h_bf16_q4_weights_t* w);
 
 cudaError_t e4h_bf16_exact_baseline(const __nv_bfloat16* d_w_bf16, const float* d_x,
@@ -133,6 +188,22 @@ cudaError_t e4h_bf16_cublas_baseline(cublasHandle_t handle, const __nv_bfloat16*
                                      e4h_work_buffer_t* wb, cudaStream_t stream);
 
 cudaError_t e4h_bf16_q4_forward(const e4h_bf16_q4_weights_t* w, const float* d_x,
+                                int32_t M, int32_t K, e4h_q4_mode_t mode,
+                                int32_t use_exact_leader,
+                                float* d_out_vals, int32_t* d_out_ids,
+                                int32_t* d_out_survivors, int32_t* d_out_fallbacks,
+                                e4h_work_buffer_t* wb, cudaStream_t stream);
+
+cudaError_t e4h_bf16_q4_audit_bounds(const e4h_bf16_q4_weights_t* w, const float* d_x,
+                                     int32_t N_queries, e4h_q4_mode_t mode,
+                                     e4h_bounds_audit_t* out_audit,
+                                     e4h_work_buffer_t* wb, cudaStream_t stream);
+
+// Matched SpecPilot-style INT8 certified BF16 screen API
+cudaError_t e4h_pack_bf16_i8(const __nv_bfloat16* d_w_bf16, int32_t V, int32_t D,
+                             e4h_bf16_i8_weights_t* out_w, cudaStream_t stream);
+void        e4h_free_bf16_i8(e4h_bf16_i8_weights_t* w);
+cudaError_t e4h_bf16_i8_forward(const e4h_bf16_i8_weights_t* w, const float* d_x,
                                 int32_t M, int32_t K, e4h_q4_mode_t mode,
                                 int32_t use_exact_leader,
                                 float* d_out_vals, int32_t* d_out_ids,
@@ -156,6 +227,11 @@ cudaError_t e4h_q8_nibble_forward(const e4h_q8_nibble_weights_t* w, const float*
                                   float* d_out_vals, int32_t* d_out_ids,
                                   int32_t* d_out_survivors, int32_t* d_out_fallbacks,
                                   e4h_work_buffer_t* wb, cudaStream_t stream);
+
+cudaError_t e4h_q8_nibble_audit_bounds(const e4h_q8_nibble_weights_t* w, const float* d_x,
+                                       int32_t N_queries, e4h_rad_mode_t rad_mode,
+                                       e4h_bounds_audit_t* out_audit,
+                                       e4h_work_buffer_t* wb, cudaStream_t stream);
 
 // Path 3 API (Per-Row INT8 -> 4+4 lossless nibble-split + Peel-k + exact_leader)
 cudaError_t e4h_pack_i8_peel(const int8_t* d_i8_codes, const float* d_scales,
@@ -181,6 +257,11 @@ cudaError_t e4h_i8_peel_forward(const e4h_i8_peel_weights_t* w, const float* d_x
                                 float* d_out_vals, int32_t* d_out_ids,
                                 int32_t* d_out_survivors, int32_t* d_out_fallbacks,
                                 e4h_work_buffer_t* wb, cudaStream_t stream);
+
+cudaError_t e4h_i8_peel_audit_bounds(const e4h_i8_peel_weights_t* w, const float* d_x,
+                                     int32_t N_queries,
+                                     e4h_bounds_audit_t* out_audit,
+                                     e4h_work_buffer_t* wb, cudaStream_t stream);
 
 #ifdef __cplusplus
 }

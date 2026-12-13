@@ -1,0 +1,16 @@
+{
+  "gpu": "NVIDIA GB10", "sm": "sm_121",
+  "build_flags": "-O3 -std=c++17 -arch=sm_121 -ftz=false --fmad=true -Xcompiler -fPIC -lineinfo", "nvcc_version": 13000,
+  "model": "Qwen4-35B-A3B", "mode": "bf16_absmax7_fp32",
+  "V": 248320, "D": 2048, "N_queries": 512,
+  "total_rows_checked": 127139840,
+  "violations_lower": 0,
+  "violations_upper": 0,
+  "fallback_queries": 0,
+  "min_lower_slack": 2.35653192,
+  "min_upper_slack": 2.38532615,
+  "min_rel_lower_slack": 0.439486631,
+  "min_rel_upper_slack": 0.437398469,
+  "min_lower_query_id": 509, "min_lower_row_id": 248110,
+  "min_upper_query_id": 509, "min_upper_row_id": 182
+}

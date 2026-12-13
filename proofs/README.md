@@ -4,7 +4,7 @@ Formal machine-checked Lean 4 verification artifact accompanying Keven Crick's *
 
 ## Trusted Code Base & Verification Summary
 
-- **Source file:** `ExactLeader.lean` (`1,455` lines, SHA-256 `c20eefca32a23a20be2c5f7d85873cf355508d83bc551f27f70cdb9538e74e5b (header comment sanitized; Lean code identical to verified ffc45a0ad0a1)`)
+- **Source file:** `ExactLeader.lean` (`1,455` lines, SHA-256 `c20eefca32a23a20be2c5f7d85873cf355508d83bc551f27f70cdb9538e74e5b`, matching `verify.log` byte-for-byte)
 - **Compiler:** Lean `4.36.0` (`x86_64-unknown-linux-gnu`, commit `611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9`, Release)
 - **Dependencies:** **Pure Lean 4 `Init` only** (zero Mathlib, zero external libraries)
 - **Status:** `lean ExactLeader.lean` exits `0` with **zero errors**, **zero warnings**, **zero `sorry`**, and **zero custom axioms**

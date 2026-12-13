@@ -1,0 +1,16 @@
+{
+  "gpu": "NVIDIA GB10", "sm": "sm_121",
+  "build_flags": "-O3 -std=c++17 -arch=sm_121 -ftz=false --fmad=true -Xcompiler -fPIC -lineinfo", "nvcc_version": 13000,
+  "model": "Inkling-2-Mini", "mode": "i8_peel64",
+  "V": 200058, "D": 2304, "N_queries": 64,
+  "total_rows_checked": 12803712,
+  "violations_lower": 0,
+  "violations_upper": 0,
+  "fallback_queries": 0,
+  "min_lower_slack": 9.56260633,
+  "min_upper_slack": 9.512115,
+  "min_rel_lower_slack": 0.415311898,
+  "min_rel_upper_slack": 0.442254955,
+  "min_lower_query_id": 20, "min_lower_row_id": 115183,
+  "min_upper_query_id": 20, "min_upper_row_id": 170772
+}

@@ -2,73 +2,70 @@
 
 **Certified 4-Bit Screening for Bit-Exact Large-Vocabulary LM Heads on NVIDIA Blackwell GPUs (`sm_120` / `sm_121`)**
 
-Author: **Keven Crick** · License: **Apache-2.0** (verbatim canonical `LICENSE` + `NOTICE`)
+Author: **Keven Crick** · License: **Apache-2.0** (verbatim canonical `LICENSE` + `NOTICE`) · Release: **v3**
 
 ---
 
 ## Overview
 
-Large-vocabulary autoregressive language models (`V = 200K–248K`) spend substantial memory-bandwidth time streaming the `lm_head` matrix (`921.9 MB – 1,017.1 MB` in BF16; `461.7–540.3 MB` in 8-bit) every decode step merely to return exact top-1 (greedy) or top-$K$ tokens.
+Large-vocabulary autoregressive language models (`V = 200K–248K`) spend substantial memory-bandwidth time streaming the unembedding matrix (`921.9 MB – 1,017.1 MB` in BF16; `461.7–540.3 MB` in 8-bit) every decode step merely to return exact top-1 (greedy) or top-$K$ tokens.
 
-Concurrent work by Brett Bonner ([`bbopen/exact-lm-head`](https://github.com/bbopen/exact-lm-head), Dec 2026) achieved exact 8-bit Cauchy–Schwarz screening on BF16 heads, but reported that 4-bit screening fails due to candidate flooding (`48.3%–90.0%` of vocabulary retained on Inkling-2-Mini, overflowing a 4,096-candidate buffer on `93.8%–100%` of rows).
+Recent systems ([SpecPilot](https://arxiv.org/pdf/2611.02501), Triton INT8 certified LM head on H100; [`bbopen/exact-lm-head`](https://github.com/bbopen/exact-lm-head), CUDA INT8 certified LM head on GB10) demonstrated exact 8-bit Cauchy–Schwarz screening on BF16 heads, building on exact inner-product pruning foundations such as [FEXIPRO (SIGMOD 2017)](https://doi.org/10.1145/3035918.3064009). Under its greedy per-row INT4 configuration, `exact-lm-head` observed candidate flooding (`48.3%–90.0%` vocabulary retained on Inkling-2-Mini, with `93.8%–100%` query overflow frequency against a 4,096-candidate buffer).
 
-This Apache-2.0 repository and accompanying paper isolate the exact mathematical cause via a **2×2 controlled ablation** on real final-layer decode hidden states from **two production-scale models** (`Qwen4-35B-A3B-Heretic`, `248,320 × 2,048`; `Inkling-2-Mini-Uncensored-Hermes`, `200,058 × 2,304`) and implement three bit-exact CUDA C++17 screening paths alongside standalone Lean 4 proofs (`proofs/ExactLeader.lean`, `41` axiom-audited theorems, `0 sorry`, `0` custom axioms):
+This Apache-2.0 repository (`v3`) and accompanying paper isolate why greedy 4-bit screening flooded, verify a complete finite-precision binary32 rounding proof, and provide a race-free CUDA C++17 library alongside standalone Lean 4 proofs (`proofs/ExactLeader.lean`, `41` axiom-audited theorems, `0 sorry`, `0` custom axioms, exact SHA-256 `c20eefca32a23a20be2c5f7d85873cf355508d83bc551f27f70cdb9538e74e5b` matching `proofs/verify.log`):
 
-1. **Safe Exact-Leader Seeding (`T = max(max_i L_i, s_j)`, Theorem 1):** While `bbopen/exact-lm-head` evaluates exact seeds for `K > 1`, its greedy `K = 1` screen prunes against `T_0 = max_i L_i` (`lower.amax()`), requiring a `2R` midpoint gap under equal radii. Evaluating one exact row (`4 KiB`) at `j = argmax_i m_i` and setting `T = max(T_0, s_j)` is provably never looser than `T_0` in the worst case (`R + e_j in [0, 2R]`) and collapses greedy 4-bit survivors **`88.5×–238.7×`** on grouped `Q4_0(g=32)` and Inkling per-row INT4 with **`0` missed winners** (`57.39M` `Q4_0` rows audited with **`0` interval violations**, including `Q8_1` activation quantization error).
-2. **Three Hardened CUDA C++17 Paths (`csrc/`):**
-   - **Path 1 (`BF16 -> Q4_0(g=32) + exact_leader`):** `+28.125%` weight-proxy bytes (`+28.32%` Qwen4 / `+28.30%` Inkling total persistent allocation including `8V` norm metadata); `M = 1, 2, 4, 8` batched weight reuse.
-   - **Path 2 (`Q8_0(g=32) -> 4+4 lossless nibble-split + exact_leader`):** **`0.00%` extra weight-plane bytes** (`16B hi + 2B fp16 scale` on Stage 1, `16B lo` on Plane B; `+0.37%` Qwen4 / `+0.33%` Inkling total allocated norm metadata; L1 mode streams only `+0.18%`/`+0.16%`).
-   - **Path 3 (`Per-Row INT8 -> 4+4 lossless nibble-split + Peel-k + exact_leader`, Theorem 2):** Contiguous held-out Persistent Outlier-Channel Peeling (`+1.95%` Qwen4 / `+1.73%` Inkling total persistent allocation at `Peel-64`) with full-domain binary32 pre-cancellation slack (`2e-4 * (||w|| + ||w_hi|| + ||w_lo_P||) * ||x||_full`), cutting Qwen4 per-row INT8 survival on identical held-out tokens `[64, 128)` from `6.97%` (`17,296`) to `1.01%` (`2,504.5`).
-3. **Production Hardening (`36/36` Tests PASS on `sm_120` & `sm_121`):**
-   - Explicit no-overflow domain guards (`|x_j| <= 1e20`, `|w_{i,j}| <= 1e4`, `D <= 8192`), full-domain `Peel-k` binary32 cancellation slack, signed-zero (`-0.0` vs `+0.0`) key canonicalization, duplicate peel-index rejection, per-call caller-owned `e4h_work_buffer_t`, and zero-host-sync device fallback.
-   - Honest negative results documented: `3+5`/`2+6` bit-split cliff (`98.65%–100%` on Qwen4 per-row INT8), large-$K$ saturation, contiguous-split vs whole-prompt holdout scope for `Peel-64`, and the honest `M = 17` INT8 Tensor Core timing crossover (`0.61×` on GB10, `0.34×` on fixed-65K RTX 5070 Ti).
+1. **Controlled `238.7×` Candidate Collapse & `0.626%` Oracle-Gap Diagnostic:** On 128 captured `Qwen4-35B-A3B-Heretic` (`248,320 × 2,048`) states under a fixed group-of-32 symmetric INT4 proxy (`d = fp16(amax/7)`, Q4_0-style nibble layout), evaluating a single exact leader row (`4 KiB`) and pruning against the safe threshold `T = max(max_i L_i, s_j)` reduces median candidates from `182,814.5` to `766.0` (`238.7×`, `0/128` missed winners) — within **`7.98` rows (`0.626%`)** of the fixed-bound offline oracle floor (`1,275.48` vs `1,283.47` mean rows; `0.016` rows / `0.007%` on `Inkling-2-Mini`, `200,058 × 2,304`).
+2. **Race-Free CUDA C++17 Kernels (`csrc/`) & `860.9M`-Row Live CUDA Bounds Audit:**
+   - **Path 1 (`BF16 -> group-32 INT4 + exact_leader`):** Supports both `E4H_ENC_ABSMAX_DIV7` (`d = fp16(amax/7)`) and `E4H_ENC_GGML_Q4_0` (`d = fp16(signed_max/-8)` reference encoder from `ggml`). Persistent overhead: `+28.32%` Qwen4 / `+28.30%` Inkling (`288.1 MB` / `260.9 MB`). Rejects unsupported `E4H_Q4_FP32` requests with `M > 1` (`cudaErrorInvalidValue`).
+   - **Matched SpecPilot-Style INT8 Screen (`csrc/path1_bf16_i8_screen.cu`):** Per-row symmetric INT8 certified BF16 screen (`+50.4%` persistent VRAM) under the identical FP32 scoring contract, filter, and exact BF16 rescoring path.
+   - **Path 2 (`Q8_0(g=32) -> 4+4 lossless nibble-split`):** **`0.00%` extra weight-plane bytes** (`16B hi + 2B fp16 scale` on Stage 1, `16B lo` on Plane B), plus `8V` allocated norm bytes (`+0.37%` Qwen4 / `+0.33%` Inkling; `E4H_RAD_L1_NO_RES_NORM` skips `r_tilde` reads while retaining `w_hat_norm` for DP4A activation error).
+   - **Path 3 (`Per-Row INT8 -> 4+4 + Peel-64`):** Persistent overhead `44V + D + 256` bytes (**`2.1447%`** Qwen4 full / **`1.9070%`** Inkling full; `2.1460%` / `1.9081%` on 65,536-row prefixes), with full-domain binary32 pre-cancellation slack.
+   - **Race-Free Filter & 70/70 Stress Suite (`sm_120` & `sm_121`):** `k_filter_candidates` keeps `overflow[m]` strictly `const` (read-only) across blocks; post-filter `k_finalize_stats` marks any total count outside `[K, max_cand]`. All 70 stress regressions (multi-block `cap-1/cap/cap+1`, mixed normal+overflow batch, BF16-rounded tie `(1,0)` vs `(1,2^-10)`, `K > num_seed_blocks`, `K=1/10/64`, dual-stream concurrency, flooded latency timing) pass with `0` failures.
+   - **Live CUDA Actual-Bounds Audit:** `860,888,064` GPU-emitted `[L_i, U_i]` rows audited directly against the exact dense CUDA kernels across all 3 paths and both models — **`0` lower violations, `0` upper violations**.
 
 ---
 
-## Verified 2-Model Controlled Ablation (`K = 1`, Safe `T = max(T_0, s_j)`, 0 Missed Winners)
+## Matched 3-Way SpecPilot Comparison (GB10 `sm_121`, Randomized 24-Round, Same FP32 Contract)
 
-| Representation | Model (`V × D`) | Arm A: `Std + T_0` | **Arm B: `Std + T`** | Arm C: `Orth + T_0` | Arm D: `Orth + T` | A/B |
+| Model | Config (`M`, cap) | Dense Ref (ms) | SpecPilot-INT8 `max(lb)` (`+50.4%`) | Grouped Q4 `max(lb)` (`+28.3%`) | **Ours: Grouped Q4 `exact_leader` (`+28.3%`)** | Ours vs Dense / INT8 |
 |---|---|---:|---:|---:|---:|---:|
-| **BF16 → `Q4_0(g=32)`** | Qwen4 (`248k × 2048`, n=128) | 73.62% (182,814.5) | **0.31% (766.0)** | 73.54% (182,608.0) | 0.31% (764.5) | **238.7×** |
-| **BF16 → Per-Row INT4 (sym)** | Qwen4 (`248k × 2048`, n=128) | 100.00% (248,320.0) | **16.16% (40,120.5)** | 100.00% (248,320.0) | 16.11% (40,008.0) | 6.2× |
-| **`Q8_0(g=32)` → `4+4`** | Qwen4 (`248k × 2048`, n=128) | 47.71% (118,471.5) | **0.17% (425.0)** | 46.88% (116,419.0) | 0.17% (424.5) | **278.8×** |
-| **Per-Row INT8 `4+4` (Peel-0)** | Qwen4 (held-out `[64,128)`) | 99.99% (248,293.0) | **6.97% (17,296.0)** | 99.99% (248,293.0) | 6.95% (17,262.5) | 14.4× |
-| **Per-Row INT8 `4+4 + Peel-64`** | Qwen4 (held-out `[64,128)`) | 90.26% (224,143.0) | **1.01% (2,504.5)** | 90.05% (223,612.0) | 0.99% (2,470.5) | **89.5×** |
-| **BF16 → `Q4_0(g=32)`** | Inkling (`200k × 2304`, n=128) | 0.06% (121.5) | **0.0005% (1.0)** | 0.05% (99.5) | 0.0005% (1.0) | **121.5×** |
-| **BF16 → Per-Row INT4 (sym)** | Inkling (`200k × 2304`, n=128) | 94.69% (189,425.5) | **1.02% (2,037.0)** | 93.69% (187,431.0) | 1.00% (1,998.0) | **93.0×** |
-| **BF16 → Per-Row INT4 (asym)** | Inkling (`200k × 2304`, n=128) | 47.10% (94,233.0) | **0.53% (1,064.5)** | 36.15% (72,324.0) | 0.51% (1,012.0) | **88.5×** |
-| **`Q8_0(g=32)` → `4+4`** | Inkling (`200k × 2304`, n=128) | 0.03% (69.0) | **0.001% (2.0)** | 0.02% (49.5) | 0.001% (2.0) | 34.5× |
-| **Per-Row INT8 `4+4` (Peel-0)** | Inkling (held-out `[64,128)`) | 72.17% (144,387.5) | **0.84% (1,670.5)** | 69.43% (138,907.5) | 0.83% (1,659.0) | 86.4× |
-| **Per-Row INT8 `4+4 + Peel-64`** | Inkling (held-out `[64,128)`) | 49.82% (99,672.0) | **0.68% (1,359.5)** | 46.55% (93,128.0) | 0.67% (1,335.5) | 73.3× |
+| Qwen4 (`248K×2048`) | `M=1`, cap `4,096` | 4.254 | 2.209 (fb `0/512`) | 5.675 (fb `329/512`) | **1.419** (fb `7/512`) | **3.00× / 1.56×** |
+| Qwen4 (`248K×2048`) | `M=1`, cap `16,384` | 4.350 | 2.228 (fb `0/512`) | 5.740 (fb `258/512`) | **1.488** (fb `1/512`) | **2.92× / 1.50×** |
+| Qwen4 (`248K×2048`) | `M=1`, cap `32,768` | 4.499 | 2.322 (fb `0/512`) | 5.993 (fb `218/512`) | **1.546** (fb `0/512`) | **2.91× / 1.50×** |
+| Qwen4 (`248K×2048`) | `M=4 / M=8`, cap `16K` | 4.511 / 8.444 | 2.423 / 2.444 (fb `0`) | 10.45 / 22.37 (fb `70`) | **1.623 / 1.684** (fb `0`) | **2.78×–5.01× / 1.49×–1.45×** |
+| Inkling (`200K×2304`) | `M=1`, cap `16,384` | 3.923 | 2.041 (fb `0/512`) | 1.367 (fb `66/512`) | **1.357** (fb `0/512`) | **2.89× / 1.50×** |
+| Inkling (`200K×2304`) | `M=4 / M=8`, cap `16K` | 3.845 / 7.654 | 2.174 / 2.467 (fb `0`) | 1.701 / 5.671 (fb `19`) | **1.377 / 1.573** (fb `0`) | **2.79×–4.86× / 1.58×–1.57×** |
 
 ---
 
-## Verified 6-Permutation Counterbalanced Hardware Benchmarks (24 Pairs, `0` Bit-Exact Mismatches)
+## Unseen-Prompt End-to-End Autoregressive Decode (`16` Prompts × `4` Genres × `32` Steps = `512` Tok/Model)
 
-| GPU & Policy | Path & Config | Alloc. Δ | Baseline (ms) | **Ours (ms)** | Speedup | Dense-Equiv. BW |
-|---|---|---:|---:|---:|---:|---:|
-| **GB10 (`sm_121`, 273 GB/s spec)**, Qwen4 `248k×2048` full | Path 1 BF16→Q4 (`M=1`, fp32 / dp4a) | +28.32% | 6.289 / 6.776 cuB | **1.565 / 1.642** | **4.02× / 4.13×** | 650.1 / 619.5 GB/s |
-| **GB10 (`sm_121`)**, Qwen4 `248k×2048` full | Path 1 BF16→Q4 (`M=4 / M=8`, dp4a) | +28.32% | 5.362 / 5.251 cuB | **1.772 / 1.839** | **3.03× / 2.86×** | 574.0 / 553.2 GB/s |
-| **GB10 (`sm_121`)**, Inkling `200k×2304` full | Path 1 BF16→Q4 (`M=1 / M=8`, dp4a) | +28.30% | 4.444 / 4.508 cuB | **1.373 / 1.496** | **3.24× / 3.01×** | 671.5 / 616.0 GB/s |
-| **GB10 (`sm_121`)**, Qwen4 `248k×2048` full | Path 2 Q8_0 `4+4` (`M=1`, L1 / CS) | +0.37% | 2.481 / 2.607 cust | **1.520 / 1.599** | **1.63× / 1.63×** | 355.4 / 337.9 GB/s |
-| **GB10 (`sm_121`)**, Inkling `200k×2304` full | Path 2 Q8_0 `4+4` (`M=1`, L1 / CS) | +0.33% | 2.252 / 2.364 cust | **1.369 / 1.447** | **1.65× / 1.63×** | 357.8 / 338.5 GB/s |
-| **GB10 (`sm_121`)**, Qwen4 `248k×2048` full | Path 3 INT8 `Peel-64` (`M=1`) | +1.95% | 2.546 cuB / 2.347 cust | **1.401** | **1.82× / 1.68×** | 363.8 GB/s |
-| **GB10 (`sm_121`)**, Inkling `200k×2304` full | Path 3 INT8 `Peel-64` (`M=1`) | +1.73% | 2.230 cuB / 2.043 cust | **1.204** | **1.85× / 1.70×** | 383.5 GB/s |
-| **RTX 5070 Ti (`sm_120`, 896 GB/s)**, Inkling `65k×2304` fixed prefix | Path 1 BF16→Q4 (`M=1`, dp4a) | +28.30% | 0.420 cuB / 0.383 cust | **0.164** | **2.56× / 2.34×** | 1,843.2 GB/s |
-| **RTX 5070 Ti (`sm_120`)**, Inkling `65k×2304` fixed prefix | Path 2 Q8_0 / Path 3 `Peel-64` (`M=1`) | +0.33% / +1.73% | 0.213 cust / 0.229 cuB | **0.164 / 0.166** | **1.30× / 1.38×** | 979.2 / 911.8 GB/s |
-| **RTX 5070 Ti (`sm_120`)**, Qwen4 `head_i8` `65k×2048` fixed prefix | Path 3 `Peel-64` (`M=1 / M=4`) | +1.95% | 0.209 / 0.213 cuB | **0.157 / 0.199** | **1.33× / 1.07×** | 858.4 / 677.0 GB/s |
-| **RTX 5070 Ti (`sm_120`)**, Qwen4 `head_i8` `65k×2048` fixed prefix | Path 3 `Peel-64` (`M=17`, crossover) | +1.95% | **0.221 cuB INT8** | 0.641 | **0.34×** *(use TC)* | 209.8 GB/s |
-
-*RTX 5070 Ti runs use a fixed, query-independent `65,536`-row prefix with a `64 MiB` L2 eviction pass to maintain a `>=128 MiB` co-resident VRAM safety floor and are never extrapolated to `248,320` rows. `cuBLAS` INT8 timings use per-token INT8 activations (timing crossover reference, not bit-identical to FP32-$x$ reference).*
+- **Qwen4-35B-A3B-Heretic** (full 40-layer BF16 eager PyTorch + `libexact_4bit_head.so`, `0/512` token or score-bit mismatches): counterbalanced E2E TPOT **`99.19 -> 96.04 ms/tok`** (`-3.15 ms/tok`, `10.08 -> 10.41 tok/s`, `1.033×`); LM head **`4.341 -> 1.492 ms`** (`p95 = 1.577 ms`, **`2.91×`**, prompt 95% CI `[2.896×, 2.910×]`); median survivors **`25.0`** (`1/512` fallback at cap `16,384`).
+- **Inkling-2-Mini** (`llama.cpp` GPU-offloaded `IQ4_XS` synced step `25.91 ms` + exact BF16 `output.weight`, `0/512` mismatches): LM head **`3.916 -> 1.353 ms`** (`p95 = 1.461 ms`, **`2.89×`**, prompt 95% CI `[2.884×, 2.906×]`); median survivors **`1.0`** (`0/512` fallbacks across all 4 genres).
 
 ---
 
-## Quickstart & Reproduction
+## Honest Operational Boundaries
+
+- **Flooded / overflowing queries:** Full-scan filter + dense fallback costs **`1.35×–1.36×`** dense latency on Path 1 and **`1.57×–1.75×`** on Path 3.
+- **Separate arithmetic contracts:** `cuBLAS` BF16 casts FP32 activations to BF16 (`100%` exact on Qwen4 PyTorch states, `0%` exact on Inkling `llama.cpp` FP32 states, explaining `18` ranked-ID swaps across `9` Inkling `K=10` queries with tight logit margins down to `0.00046`, vs `0/1,280` mismatches against the exact FP32-input dense reference).
+- **Large-$K$ and $M=17$ INT8 TC crossover:** Certified 4-bit screening targets $K=1$ and small-$K$; at $M=17$, `cuBLAS` INT8 TC outperforms Path 3 `Peel-64` (`0.64×` GB10, `0.42×` RTX 5070 Ti 65K prefix).
+
+---
+
+## Quickstart & Full Reproduction
 
 ```bash
-# Build library, run all 36 CUDA unit/adversarial tests, verify Python sanitization/ABI, and replot figures
+# Runs clean build, 70 CUDA stress tests, live CUDA bounds audit + 3-way SpecPilot check
+# on the shipped 2.1 MB redistributable fixture (tests/fixture/), Lean SHA-256/replay check,
+# Python ABI/sanitization tests, and fresh vector figure regeneration:
 bash scripts/reproduce.sh
 
-# Verify standalone Lean 4 abstract proofs (Lean 4.36+, zero Mathlib)
+# Verify standalone Lean 4.36.0 abstract proofs (pure Init, zero Mathlib):
 lean proofs/ExactLeader.lean
+
+# Re-run exhaustive 57.39M / 229.57M simulation & encoder audit against local BF16 weights:
+python3 scripts/audit_57m_simulation.py --help
 ```
+
+Frozen model tensor SHA-256 hashes, prompt IDs (`benchmarks/unseen_prompts.json`), random seeds, and exact `nvcc` build flags are recorded in `benchmarks/MANIFEST.json`.

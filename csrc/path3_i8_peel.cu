@@ -252,6 +252,87 @@ __global__ void k_i8_exact_block_reduce_k1(
     }
 }
 
+// Batch-optimized same-contract Per-Row INT8 exact baseline (reads each weight row ONCE across M_FIXED tokens,
+// executing the exact 0-ULP bit-identical per-lane FMA order & warp sum as i8_row_dot_warp_direct!).
+template <int M_FIXED>
+__global__ void k_i8_exact_block_reduce_k1_batched(
+    const int8_t*  __restrict__ q_codes,
+    const float*   __restrict__ scales,
+    const float*   __restrict__ x,        // [M_actual, D]
+    int32_t V, int32_t D, int32_t M_actual,
+    uint64_t* __restrict__ block_top      // [M_actual, gridDim.x]
+) {
+    extern __shared__ float smem_x[];     // [M_FIXED, D]
+    for (int idx = threadIdx.x; idx < M_actual * D; idx += blockDim.x) smem_x[idx] = x[idx];
+    __syncthreads();
+
+    const int warp_id = threadIdx.x >> 5;
+    const int lane    = threadIdx.x & 31;
+    const int nwarps  = blockDim.x >> 5;
+    const int n_vec   = D >> 4;
+    const int rows_per_block = nwarps * 4;
+
+    uint64_t best_key[M_FIXED];
+    #pragma unroll
+    for (int m = 0; m < M_FIXED; ++m) best_key[m] = 0ull;
+
+    for (int base_row = blockIdx.x * rows_per_block; base_row < V; base_row += gridDim.x * rows_per_block) {
+        for (int r = warp_id; r < rows_per_block; r += nwarps) {
+            const int row = base_row + r;
+            if (row >= V) break;
+            const float sc = __ldg(&scales[row]);
+            const uint4* q4 = reinterpret_cast<const uint4*>(q_codes + (size_t) row * D);
+            float acc[M_FIXED];
+            #pragma unroll
+            for (int m = 0; m < M_FIXED; ++m) acc[m] = 0.0f;
+
+            for (int v = lane; v < n_vec; v += 32) {
+                const uint4 wv = __ldg(&q4[v]);
+                const int8_t* qb = reinterpret_cast<const int8_t*>(&wv);
+                #pragma unroll
+                for (int m = 0; m < M_FIXED; ++m) {
+                    if (m >= M_actual) break;
+                    const float4* x4 = reinterpret_cast<const float4*>(smem_x + (size_t) m * D);
+                    const float4 xa = x4[(v << 2) + 0];
+                    const float4 xb = x4[(v << 2) + 1];
+                    const float4 xc = x4[(v << 2) + 2];
+                    const float4 xd = x4[(v << 2) + 3];
+                    acc[m] = fmaf((float) qb[0],  xa.x, acc[m]); acc[m] = fmaf((float) qb[1],  xa.y, acc[m]);
+                    acc[m] = fmaf((float) qb[2],  xa.z, acc[m]); acc[m] = fmaf((float) qb[3],  xa.w, acc[m]);
+                    acc[m] = fmaf((float) qb[4],  xb.x, acc[m]); acc[m] = fmaf((float) qb[5],  xb.y, acc[m]);
+                    acc[m] = fmaf((float) qb[6],  xb.z, acc[m]); acc[m] = fmaf((float) qb[7],  xb.w, acc[m]);
+                    acc[m] = fmaf((float) qb[8],  xc.x, acc[m]); acc[m] = fmaf((float) qb[9],  xc.y, acc[m]);
+                    acc[m] = fmaf((float) qb[10], xc.z, acc[m]); acc[m] = fmaf((float) qb[11], xc.w, acc[m]);
+                    acc[m] = fmaf((float) qb[12], xd.x, acc[m]); acc[m] = fmaf((float) qb[13], xd.y, acc[m]);
+                    acc[m] = fmaf((float) qb[14], xd.z, acc[m]); acc[m] = fmaf((float) qb[15], xd.w, acc[m]);
+                }
+            }
+            #pragma unroll
+            for (int m = 0; m < M_FIXED; ++m) {
+                if (m >= M_actual) break;
+                const float dot = sc * warp_sum_f32(acc[m]);
+                if (lane == 0) {
+                    const uint64_t key = pack_score_id(dot, row);
+                    if (key > best_key[m]) best_key[m] = key;
+                }
+            }
+        }
+    }
+
+    __shared__ uint64_t s_top[M_FIXED][8];
+    if (lane == 0) {
+        #pragma unroll
+        for (int m = 0; m < M_FIXED; ++m) s_top[m][warp_id] = best_key[m];
+    }
+    __syncthreads();
+    if (threadIdx.x < M_actual) {
+        const int m = threadIdx.x;
+        uint64_t bmax = 0ull;
+        for (int w = 0; w < nwarps; ++w) if (s_top[m][w] > bmax) bmax = s_top[m][w];
+        block_top[(size_t) m * gridDim.x + blockIdx.x] = bmax;
+    }
+}
+
 template <bool RECONSTRUCT>
 __global__ void k_i8_exact_finish_k1(
     const int8_t*  __restrict__ q_codes,
@@ -348,7 +429,7 @@ __global__ void k_i8_exact_full_logits(
 // Stage 1: Per-Row INT8 4-bit hi-plane __dp4a + Peel-k low-nibble exact correction!
 // Theorem 2: Exact residual bound = r_rest_tilde[row] * ||x_R||_2 + w_hat_norm[row] * ||x - x_hat||_2
 // ============================================================================
-template <int M_FIXED>
+template <int M_FIXED, bool WRITE_LB = false>
 __global__ void k_i8_peel_screen_dp4a(
     const uint8_t* __restrict__ hi_plane,     // [V, D/2]
     const uint8_t* __restrict__ peel_lo,      // [V, peel_k/2] or nullptr
@@ -370,6 +451,7 @@ __global__ void k_i8_peel_screen_dp4a(
     int32_t M_actual,
     int32_t use_exact_leader,
     float*    __restrict__ u_buf,             // [M, V]
+    float*    __restrict__ l_buf,             // [M, V] or nullptr when !WRITE_LB
     uint64_t* __restrict__ block_top,         // [M, gridDim.x]
     uint64_t* __restrict__ block_lb           // [M, gridDim.x]
 ) {
@@ -493,7 +575,11 @@ __global__ void k_i8_peel_screen_dp4a(
                 const float delta = fmaf(rt, hn[m], fmaf(wn, he[m], wm * hf[m]));
                 const float ub    = mid + delta;
                 const float lb    = mid - delta;
-                u_buf[(size_t) m * V + row] = (isfinite(ub) && isfinite(lb)) ? ub : NAN;
+                const bool ok     = isfinite(ub) && isfinite(lb);
+                u_buf[(size_t) m * V + row] = ok ? ub : NAN;
+                if constexpr (WRITE_LB) {
+                    l_buf[(size_t) m * V + row] = ok ? lb : NAN;
+                }
                 const float key_score = use_exact_leader ? mid : lb;
                 const uint64_t k  = pack_score_id(key_score, row);
                 const uint64_t kl = pack_score_id(lb, row);
@@ -744,12 +830,13 @@ cudaError_t e4h_pack_i8_peel(const int8_t* d_i8_codes, const float* d_scales,
     ALLOC(d_nf, sizeof(int32_t));
     #undef ALLOC
 
-    cudaMemcpyAsync(out_w->d_peel_mask, h_mask, (size_t) D, cudaMemcpyHostToDevice, stream);
-    if (peel_k > 0) {
-        cudaMemcpyAsync(out_w->d_peel_idx, h_peel_idx, (size_t) peel_k * sizeof(int32_t),
-                        cudaMemcpyHostToDevice, stream);
+    err = cudaMemcpyAsync(out_w->d_peel_mask, h_mask, (size_t) D, cudaMemcpyHostToDevice, stream);
+    if (err == cudaSuccess && peel_k > 0) {
+        err = cudaMemcpyAsync(out_w->d_peel_idx, h_peel_idx, (size_t) peel_k * sizeof(int32_t),
+                              cudaMemcpyHostToDevice, stream);
     }
-    cudaMemsetAsync(d_nf, 0, sizeof(int32_t), stream);
+    if (err == cudaSuccess) err = cudaMemsetAsync(d_nf, 0, sizeof(int32_t), stream);
+    if (err != cudaSuccess) { free(h_mask); cudaFree(d_nf); e4h_free_i8_peel(out_w); return err; }
 
     const int grid = (V + 7) / 8;
     e4h::k_pack_i8_peel<<<grid, 256, 0, stream>>>(
@@ -757,14 +844,17 @@ cudaError_t e4h_pack_i8_peel(const int8_t* d_i8_codes, const float* d_scales,
         V, D, peel_k, out_w->d_hi, out_w->d_lo, out_w->d_peel_lo,
         out_w->d_scales, out_w->d_r_rest_tilde, out_w->d_w_hat_norm, out_w->d_w_mag_norm, d_nf
     );
+    err = cudaGetLastError();
+    if (err != cudaSuccess) { free(h_mask); cudaFree(d_nf); e4h_free_i8_peel(out_w); return err; }
 
     int32_t h_nf = 0;
     err = cudaMemcpyAsync(&h_nf, d_nf, sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
-    cudaStreamSynchronize(stream);
+    if (err == cudaSuccess) err = cudaStreamSynchronize(stream);
     cudaFree(d_nf);
     free(h_mask);
+    if (err != cudaSuccess) { e4h_free_i8_peel(out_w); return err; }
     out_w->has_nonfinite = h_nf;
-    return err;
+    return cudaSuccess;
 }
 
 void e4h_free_i8_peel(e4h_i8_peel_weights_t* w) {
@@ -785,19 +875,44 @@ cudaError_t e4h_i8_exact_baseline(const int8_t* d_i8_codes, const float* d_scale
                                   const float* d_x, int32_t V, int32_t D, int32_t M, int32_t K,
                                   float* d_out_vals, int32_t* d_out_ids,
                                   e4h_work_buffer_t* wb, cudaStream_t stream) {
-    if (!d_i8_codes || !d_scales || !d_x || !wb) return cudaErrorInvalidValue;
+    if (!d_i8_codes || !d_scales || !d_x || !wb ||
+        V <= 0 || D <= 0 || (D % 32) != 0 || M <= 0 || M > wb->M_cap || K <= 0 || K > 64) {
+        return cudaErrorInvalidValue;
+    }
     const int num_blocks = (V + 31) / 32;
-    const size_t smem = (size_t) D * sizeof(float);
+    const size_t row_smem = (size_t) D * sizeof(float);
     if (K == 1) {
-        dim3 grid(num_blocks, M);
-        e4h::k_i8_exact_block_reduce_k1<false><<<grid, 256, smem, stream>>>(
-            d_i8_codes, nullptr, nullptr, d_scales, d_x, V, D, M, wb->d_block_top, nullptr);
+        if (M == 1 || row_smem * 2 > 45056) {
+            dim3 grid(num_blocks, M);
+            e4h::k_i8_exact_block_reduce_k1<false><<<grid, 256, row_smem, stream>>>(
+                d_i8_codes, nullptr, nullptr, d_scales, d_x, V, D, M, wb->d_block_top, nullptr);
+        } else {
+            // Batch-optimized same-contract INT8 baseline: reads weights ONCE per tile (0-ULP identical!)
+            const int max_m_tile = (row_smem * 4 <= 45056) ? 4 : 2;
+            for (int m0 = 0; m0 < M; m0 += max_m_tile) {
+                const int mc = (M - m0 < max_m_tile) ? (M - m0) : max_m_tile;
+                if (mc == 1) {
+                    dim3 grid(num_blocks, 1);
+                    e4h::k_i8_exact_block_reduce_k1<false><<<grid, 256, row_smem, stream>>>(
+                        d_i8_codes, nullptr, nullptr, d_scales, d_x + (size_t) m0 * D, V, D, 1,
+                        wb->d_block_top + (size_t) m0 * num_blocks, nullptr);
+                } else if (mc <= 2) {
+                    e4h::k_i8_exact_block_reduce_k1_batched<2><<<num_blocks, 256, 2 * row_smem, stream>>>(
+                        d_i8_codes, d_scales, d_x + (size_t) m0 * D, V, D, mc,
+                        wb->d_block_top + (size_t) m0 * num_blocks);
+                } else {
+                    e4h::k_i8_exact_block_reduce_k1_batched<4><<<num_blocks, 256, 4 * row_smem, stream>>>(
+                        d_i8_codes, d_scales, d_x + (size_t) m0 * D, V, D, mc,
+                        wb->d_block_top + (size_t) m0 * num_blocks);
+                }
+            }
+        }
         e4h::k_i8_exact_finish_k1<false><<<M, 256, 0, stream>>>(
             d_i8_codes, nullptr, nullptr, d_scales, d_x, wb->d_block_top, num_blocks, D, M,
             d_out_vals, d_out_ids, nullptr);
     } else {
         dim3 grid(num_blocks, M);
-        e4h::k_i8_exact_full_logits<false><<<grid, 256, smem, stream>>>(
+        e4h::k_i8_exact_full_logits<false><<<grid, 256, row_smem, stream>>>(
             d_i8_codes, nullptr, nullptr, d_scales, d_x, V, D, M, wb->d_u_buf, nullptr);
         e4h::k_logits_topk<<<M, 256, 0, stream>>>(
             wb->d_u_buf, V, M, K, d_out_vals, d_out_ids, nullptr);
@@ -878,8 +993,8 @@ cudaError_t e4h_i8_peel_forward(const e4h_i8_peel_weights_t* w, const float* d_x
         return cudaGetLastError();
     }
 
-    cudaMemsetAsync(wb->d_cand_counts, 0, (size_t) M * sizeof(int32_t), stream);
-    cudaMemsetAsync(wb->d_overflow,    0, (size_t) M * sizeof(int32_t), stream);
+    E4H_CUDA_CHECK_RET(cudaMemsetAsync(wb->d_cand_counts, 0, (size_t) M * sizeof(int32_t), stream));
+    E4H_CUDA_CHECK_RET(cudaMemsetAsync(wb->d_overflow,    0, (size_t) M * sizeof(int32_t), stream));
 
     // Stage 0: Compute ||x_R||_2 AND full ||x||_2 + Q8_1 quantization + no-overflow domain check
     e4h::k_prep_activations<<<M, 256, 0, stream>>>(
@@ -899,14 +1014,15 @@ cudaError_t e4h_i8_peel_forward(const e4h_i8_peel_weights_t* w, const float* d_x
         auto launch = [&](auto m_tag) {
             constexpr int MF = decltype(m_tag)::value;
             const size_t smem = (size_t) MF * row_smem;
-            e4h::k_i8_peel_screen_dp4a<MF><<<num_blocks, 256, smem, stream>>>(
+            e4h::k_i8_peel_screen_dp4a<MF, false><<<num_blocks, 256, smem, stream>>>(
                 w->d_hi, w->d_peel_lo, w->d_peel_idx, w->d_scales, w->d_r_rest_tilde,
                 w->d_w_hat_norm, w->d_w_mag_norm,
                 d_x + (size_t) m0 * D, wb->d_xq + (size_t) m0 * D,
                 wb->d_xd + (size_t) m0 * nb, wb->d_xs + (size_t) m0 * nb,
                 wb->d_h_norm + m0, wb->d_h_norm_full + m0, wb->d_h_err_norm + m0,
                 V, D, w->peel_k, mc, use_exact_leader,
-                wb->d_u_buf + (size_t) m0 * V, wb->d_block_top + (size_t) m0 * num_blocks,
+                wb->d_u_buf + (size_t) m0 * V, nullptr,
+                wb->d_block_top + (size_t) m0 * num_blocks,
                 wb->d_block_lb + (size_t) m0 * num_blocks
             );
         };
@@ -963,6 +1079,79 @@ cudaError_t e4h_i8_peel_forward(const e4h_i8_peel_weights_t* w, const float* d_x
     }
 
     return cudaGetLastError();
+}
+
+cudaError_t e4h_i8_peel_audit_bounds(const e4h_i8_peel_weights_t* w, const float* d_x,
+                                     int32_t N_queries,
+                                     e4h_bounds_audit_t* out_audit,
+                                     e4h_work_buffer_t* wb, cudaStream_t stream) {
+    if (!w || !d_x || !out_audit || !wb || N_queries <= 0 || w->V > wb->V_cap || w->D > wb->D_cap) {
+        return cudaErrorInvalidValue;
+    }
+    e4h::audit_bounds_init(out_audit);
+    if (w->has_nonfinite) {
+        out_audit->fallback_queries = N_queries;
+        return cudaSuccess;
+    }
+
+    const int32_t V = w->V;
+    const int32_t D = w->D;
+    const int nb = D / 32;
+    const int num_blocks = (V + 127) / 128;
+    const int ref_blocks = (V + 31) / 32;
+    const size_t row_smem = (size_t) D + (size_t) nb * (sizeof(float) + sizeof(int32_t)) +
+                            (size_t) w->peel_k * sizeof(float);
+
+    float *d_lb = nullptr, *d_ref = nullptr;
+    cudaError_t err = cudaMalloc(&d_lb, (size_t) V * sizeof(float));
+    if (err != cudaSuccess) return err;
+    err = cudaMalloc(&d_ref, (size_t) V * sizeof(float));
+    if (err != cudaSuccess) { cudaFree(d_lb); return err; }
+
+    std::vector<float> h_lb(V), h_ub(V), h_ref(V);
+    int32_t h_nf = 0;
+
+    for (int32_t q = 0; q < N_queries; ++q) {
+        const float* xq_ptr = d_x + (size_t) q * D;
+        e4h::k_prep_activations<<<1, 256, 0, stream>>>(
+            xq_ptr, w->d_peel_mask, 1, D,
+            wb->d_h_norm, wb->d_h_norm_full, wb->d_h_err_norm, nullptr,
+            wb->d_xq, wb->d_xd, wb->d_xs, wb->d_x_nonfinite
+        );
+        err = cudaMemcpyAsync(&h_nf, wb->d_x_nonfinite, sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
+        if (err == cudaSuccess) err = cudaStreamSynchronize(stream);
+        if (err != cudaSuccess) { cudaFree(d_lb); cudaFree(d_ref); return err; }
+        if (h_nf != 0) {
+            out_audit->fallback_queries++;
+            continue;
+        }
+
+        e4h::k_i8_peel_screen_dp4a<1, true><<<num_blocks, 256, row_smem, stream>>>(
+            w->d_hi, w->d_peel_lo, w->d_peel_idx, w->d_scales, w->d_r_rest_tilde,
+            w->d_w_hat_norm, w->d_w_mag_norm,
+            xq_ptr, wb->d_xq, wb->d_xd, wb->d_xs,
+            wb->d_h_norm, wb->d_h_norm_full, wb->d_h_err_norm,
+            V, D, w->peel_k, 1, 1,
+            wb->d_u_buf, d_lb, wb->d_block_top, wb->d_block_lb
+        );
+
+        dim3 rgrid(ref_blocks, 1);
+        e4h::k_i8_exact_full_logits<true><<<rgrid, 256, (size_t) D * sizeof(float), stream>>>(
+            nullptr, w->d_hi, w->d_lo, w->d_scales, xq_ptr, V, D, 1, d_ref, nullptr
+        );
+        err = cudaGetLastError();
+        if (err == cudaSuccess) err = cudaMemcpyAsync(h_lb.data(), d_lb, (size_t) V * 4, cudaMemcpyDeviceToHost, stream);
+        if (err == cudaSuccess) err = cudaMemcpyAsync(h_ub.data(), wb->d_u_buf, (size_t) V * 4, cudaMemcpyDeviceToHost, stream);
+        if (err == cudaSuccess) err = cudaMemcpyAsync(h_ref.data(), d_ref, (size_t) V * 4, cudaMemcpyDeviceToHost, stream);
+        if (err == cudaSuccess) err = cudaStreamSynchronize(stream);
+        if (err != cudaSuccess) { cudaFree(d_lb); cudaFree(d_ref); return err; }
+
+        e4h::audit_bounds_accum_query(out_audit, q, V, h_lb.data(), h_ub.data(), h_ref.data());
+    }
+
+    cudaFree(d_lb);
+    cudaFree(d_ref);
+    return cudaSuccess;
 }
 
 } // extern "C"

@@ -1,0 +1,27 @@
+{
+  "description": "Small redistributable fixture for end-to-end reproduction without full LLM checkpoints.",
+  "seed": 20261213,
+  "V": 4096,
+  "D": 256,
+  "N": 32,
+  "outlier_channels": [
+    0,
+    7,
+    19,
+    31,
+    64,
+    95,
+    128,
+    211
+  ],
+  "files": {
+    "fixture_w_bf16.bin": {
+      "bytes": 2097152,
+      "sha256": "a4c2752a2a334f69d267568bfd65abe088748514fdf1b722e0a5c3781ac9d294"
+    },
+    "fixture_h_fp32.npy": {
+      "bytes": 32896,
+      "sha256": "3268d10a2ae2a50148dc478af69ed35f135edeb9bd1036b4bb7055ad2a002272"
+    }
+  }
+}

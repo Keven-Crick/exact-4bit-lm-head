@@ -10,8 +10,8 @@
 // Bijection: u = q + 128 in [0..255], h = u >> 4 in [0..15], l = u & 15 in [0..15]
 //   q = (16*h - 120.5) + (l - 7.5),  |l - 7.5| <= 7.5.
 // Supports both:
-//   - E4H_RAD_CS: tighter FP64-derived per-row Euclidean residual norm (+0.19% metadata)
-//   - E4H_RAD_L1_ZERO_META: strictly 0 extra metadata bytes via block-wise L1 bound (7.5 * sum_b |d_b| * ||x_b||_1)
+//   - E4H_RAD_CS: tighter FP64-derived per-row Euclidean residual norm r_tilde + w_hat_norm (+0.33%-0.37% allocated norms)
+//   - E4H_RAD_L1_NO_RES_NORM: block-wise L1 residual bound (0.00% extra weight-plane bytes; skips r_tilde reads, reads w_hat_norm for DP4A x-error)
 
 #include "common.cuh"
 #include <string.h>
@@ -352,23 +352,24 @@ __global__ void k_q8_exact_full_logits(
 // Stage 1: Q8_0(g=32) Plane-A-only 4-bit __dp4a screening (reads ONLY 18B/block!).
 // Plane B (low nibbles, 16B/block) is completely untouched.
 // ============================================================================
-template <int M_FIXED, bool ZERO_META_L1>
+template <int M_FIXED, bool L1_NO_RES_NORM, bool WRITE_LB = false>
 __global__ void k_q8_nibble_screen_dp4a(
     const uint8_t* __restrict__ hi_plane,   // [V, D/2]
     const __half*  __restrict__ scales,     // [V, D/32]
-    const float*   __restrict__ r_tilde,    // [V] (used if !ZERO_META_L1)
+    const float*   __restrict__ r_tilde,    // [V] (used if !L1_NO_RES_NORM)
     const float*   __restrict__ w_hat_norm, // [V]
     const int8_t*  __restrict__ xq,         // [M, D]
     const float*   __restrict__ xd,         // [M, D/32]
     const int32_t* __restrict__ xs,         // [M, D/32]
     const float*   __restrict__ h_norm,     // [M]
     const float*   __restrict__ h_err,      // [M]
-    const float*   __restrict__ h_blk_l1,   // [M, D/32] (used if ZERO_META_L1)
+    const float*   __restrict__ h_blk_l1,   // [M, D/32] (used if L1_NO_RES_NORM)
     int32_t V,
     int32_t D,
     int32_t M_actual,
     int32_t use_exact_leader,
     float*    __restrict__ u_buf,           // [M, V]
+    float*    __restrict__ l_buf,           // [M, V] or nullptr when !WRITE_LB
     uint64_t* __restrict__ block_top,       // [M, gridDim.x]
     uint64_t* __restrict__ block_lb         // [M, gridDim.x]
 ) {
@@ -383,7 +384,7 @@ __global__ void k_q8_nibble_screen_dp4a(
     for (int idx = threadIdx.x; idx < M_actual * nb; idx += blockDim.x) {
         xd_s[idx] = xd[idx];
         xs_s[idx] = xs[idx];
-        if constexpr (ZERO_META_L1) l1_s[idx] = h_blk_l1[idx];
+        if constexpr (L1_NO_RES_NORM) l1_s[idx] = h_blk_l1[idx];
     }
     __syncthreads();
 
@@ -450,7 +451,7 @@ __global__ void k_q8_nibble_screen_dp4a(
                     const float blk_dot = (16.0f * (float) s - 120.5f * (float) xs_s[(size_t) m * nb + b]) *
                                           (dw * xd_s[(size_t) m * nb + b]);
                     acc[m] += blk_dot;
-                    if constexpr (ZERO_META_L1) {
+                    if constexpr (L1_NO_RES_NORM) {
                         l1_acc[m] = fmaf(adw, l1_s[(size_t) m * nb + b], l1_acc[m]);
                     }
                 }
@@ -463,7 +464,7 @@ __global__ void k_q8_nibble_screen_dp4a(
             acc[m] += __shfl_down_sync(0xFFFFFFFFu, acc[m], 4);
             acc[m] += __shfl_down_sync(0xFFFFFFFFu, acc[m], 2);
             acc[m] += __shfl_down_sync(0xFFFFFFFFu, acc[m], 1);
-            if constexpr (ZERO_META_L1) {
+            if constexpr (L1_NO_RES_NORM) {
                 l1_acc[m] += __shfl_down_sync(0xFFFFFFFFu, l1_acc[m], 4);
                 l1_acc[m] += __shfl_down_sync(0xFFFFFFFFu, l1_acc[m], 2);
                 l1_acc[m] += __shfl_down_sync(0xFFFFFFFFu, l1_acc[m], 1);
@@ -471,23 +472,27 @@ __global__ void k_q8_nibble_screen_dp4a(
         }
 
         if (valid && sub_lane == 0) {
-            const float rt = ZERO_META_L1 ? 0.0f : __ldg(&r_tilde[row]);
+            const float rt = L1_NO_RES_NORM ? 0.0f : __ldg(&r_tilde[row]);
             const float wn = __ldg(&w_hat_norm[row]);
             #pragma unroll
             for (int m = 0; m < M_FIXED; ++m) {
                 if (m >= M_actual) break;
                 const float mid = acc[m];
                 float delta;
-                if constexpr (ZERO_META_L1) {
-                    // Sound L1 + activation quantization bound: 7.51 * sum_b |d_b|*||x_b||_1 + ||w_hat||_2*||x - x_hat||_2
-                    // (0.01 multiplier slack strictly exceeds Higham gamma_n * 128 for all D <= 8192)
+                if constexpr (L1_NO_RES_NORM) {
+                    // Sound L1 + activation quantization bound: 7.51 * sum_b |d_b|*||x_b||_1 + ||w_hat||_2*||x - x_hat||_2 + 1e-5
+                    // Exact kernel reduction depth is n <= 40 at D <= 8192 (128 * gamma_40 = 3.05e-4 << 0.01).
                     delta = fmaf(7.51f, l1_acc[m], wn * he[m] + 1e-5f);
                 } else {
                     delta = fmaf(rt, hn[m], wn * he[m]);
                 }
                 const float ub = mid + delta;
                 const float lb = mid - delta;
-                u_buf[(size_t) m * V + row] = (isfinite(ub) && isfinite(lb)) ? ub : NAN;
+                const bool ok  = isfinite(ub) && isfinite(lb);
+                u_buf[(size_t) m * V + row] = ok ? ub : NAN;
+                if constexpr (WRITE_LB) {
+                    l_buf[(size_t) m * V + row] = ok ? lb : NAN;
+                }
                 const float key_score = use_exact_leader ? mid : lb;
                 const uint64_t k  = pack_score_id(key_score, row);
                 const uint64_t kl = pack_score_id(lb, row);
@@ -716,19 +721,23 @@ cudaError_t e4h_pack_q8_nibble(const int8_t* d_q8_codes, const __half* d_q8_scal
     ALLOC(d_nf, sizeof(int32_t));
     #undef ALLOC
 
-    cudaMemsetAsync(d_nf, 0, sizeof(int32_t), stream);
+    err = cudaMemsetAsync(d_nf, 0, sizeof(int32_t), stream);
+    if (err != cudaSuccess) { cudaFree(d_nf); e4h_free_q8_nibble(out_w); return err; }
     const int grid = (V + 7) / 8;
     e4h::k_pack_q8_nibble<<<grid, 256, 0, stream>>>(
         d_q8_codes, d_q8_scales, V, D,
         out_w->d_hi, out_w->d_scales, out_w->d_lo,
         out_w->d_r_tilde, out_w->d_w_hat_norm, d_nf
     );
+    err = cudaGetLastError();
+    if (err != cudaSuccess) { cudaFree(d_nf); e4h_free_q8_nibble(out_w); return err; }
     int32_t h_nf = 0;
     err = cudaMemcpyAsync(&h_nf, d_nf, sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
-    cudaStreamSynchronize(stream);
+    if (err == cudaSuccess) err = cudaStreamSynchronize(stream);
     cudaFree(d_nf);
+    if (err != cudaSuccess) { e4h_free_q8_nibble(out_w); return err; }
     out_w->has_nonfinite = h_nf;
-    return err;
+    return cudaSuccess;
 }
 
 void e4h_free_q8_nibble(e4h_q8_nibble_weights_t* w) {
@@ -801,19 +810,19 @@ cudaError_t e4h_q8_nibble_forward(const e4h_q8_nibble_weights_t* w, const float*
         return cudaGetLastError();
     }
 
-    cudaMemsetAsync(wb->d_cand_counts, 0, (size_t) M * sizeof(int32_t), stream);
-    cudaMemsetAsync(wb->d_overflow,    0, (size_t) M * sizeof(int32_t), stream);
+    E4H_CUDA_CHECK_RET(cudaMemsetAsync(wb->d_cand_counts, 0, (size_t) M * sizeof(int32_t), stream));
+    E4H_CUDA_CHECK_RET(cudaMemsetAsync(wb->d_overflow,    0, (size_t) M * sizeof(int32_t), stream));
 
     e4h::k_prep_activations<<<M, 256, 0, stream>>>(
         d_x, nullptr, M, D,
         wb->d_h_norm, wb->d_h_norm_full, wb->d_h_err_norm,
-        (rad_mode == E4H_RAD_L1_ZERO_META) ? wb->d_h_block_l1 : nullptr,
+        (rad_mode == E4H_RAD_L1_NO_RES_NORM) ? wb->d_h_block_l1 : nullptr,
         wb->d_xq, wb->d_xd, wb->d_xs, wb->d_x_nonfinite
     );
 
     const int num_blocks = (V + 127) / 128;
     const int nb = D / 32;
-    const bool is_l1 = (rad_mode == E4H_RAD_L1_ZERO_META);
+    const bool is_l1 = (rad_mode == E4H_RAD_L1_NO_RES_NORM);
     const size_t row_smem = (size_t) D + (size_t) nb * (sizeof(float) + sizeof(int32_t) + (is_l1 ? sizeof(float) : 0));
     const int max_m_tile = (row_smem * 8 <= 45056) ? 8 : ((row_smem * 4 <= 45056) ? 4 : 1);
 
@@ -823,12 +832,13 @@ cudaError_t e4h_q8_nibble_forward(const e4h_q8_nibble_weights_t* w, const float*
             constexpr int MF = decltype(m_tag)::value;
             constexpr bool L1 = decltype(l1_tag)::value;
             const size_t smem = (size_t) MF * row_smem;
-            e4h::k_q8_nibble_screen_dp4a<MF, L1><<<num_blocks, 256, smem, stream>>>(
+            e4h::k_q8_nibble_screen_dp4a<MF, L1, false><<<num_blocks, 256, smem, stream>>>(
                 w->d_hi, w->d_scales, w->d_r_tilde, w->d_w_hat_norm,
                 wb->d_xq + (size_t) m0 * D, wb->d_xd + (size_t) m0 * nb, wb->d_xs + (size_t) m0 * nb,
                 wb->d_h_norm + m0, wb->d_h_err_norm + m0, wb->d_h_block_l1 + (size_t) m0 * nb,
                 V, D, mc, use_exact_leader,
-                wb->d_u_buf + (size_t) m0 * V, wb->d_block_top + (size_t) m0 * num_blocks,
+                wb->d_u_buf + (size_t) m0 * V, nullptr,
+                wb->d_block_top + (size_t) m0 * num_blocks,
                 wb->d_block_lb + (size_t) m0 * num_blocks
             );
         };
@@ -893,6 +903,89 @@ cudaError_t e4h_q8_nibble_forward(const e4h_q8_nibble_weights_t* w, const float*
     }
 
     return cudaGetLastError();
+}
+
+cudaError_t e4h_q8_nibble_audit_bounds(const e4h_q8_nibble_weights_t* w, const float* d_x,
+                                       int32_t N_queries, e4h_rad_mode_t rad_mode,
+                                       e4h_bounds_audit_t* out_audit,
+                                       e4h_work_buffer_t* wb, cudaStream_t stream) {
+    if (!w || !d_x || !out_audit || !wb || N_queries <= 0 || w->V > wb->V_cap || w->D > wb->D_cap) {
+        return cudaErrorInvalidValue;
+    }
+    e4h::audit_bounds_init(out_audit);
+    if (w->has_nonfinite) {
+        out_audit->fallback_queries = N_queries;
+        return cudaSuccess;
+    }
+
+    const int32_t V = w->V;
+    const int32_t D = w->D;
+    const int nb = D / 32;
+    const bool is_l1 = (rad_mode == E4H_RAD_L1_NO_RES_NORM);
+    const int num_blocks = (V + 127) / 128;
+    const int ref_blocks = (V + 31) / 32;
+    const size_t row_smem = (size_t) D + (size_t) nb * (sizeof(float) + sizeof(int32_t) + (is_l1 ? sizeof(float) : 0));
+
+    float *d_lb = nullptr, *d_ref = nullptr;
+    cudaError_t err = cudaMalloc(&d_lb, (size_t) V * sizeof(float));
+    if (err != cudaSuccess) return err;
+    err = cudaMalloc(&d_ref, (size_t) V * sizeof(float));
+    if (err != cudaSuccess) { cudaFree(d_lb); return err; }
+
+    std::vector<float> h_lb(V), h_ub(V), h_ref(V);
+    int32_t h_nf = 0;
+
+    for (int32_t q = 0; q < N_queries; ++q) {
+        const float* xq_ptr = d_x + (size_t) q * D;
+        e4h::k_prep_activations<<<1, 256, 0, stream>>>(
+            xq_ptr, nullptr, 1, D,
+            wb->d_h_norm, wb->d_h_norm_full, wb->d_h_err_norm,
+            is_l1 ? wb->d_h_block_l1 : nullptr,
+            wb->d_xq, wb->d_xd, wb->d_xs, wb->d_x_nonfinite
+        );
+        err = cudaMemcpyAsync(&h_nf, wb->d_x_nonfinite, sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
+        if (err == cudaSuccess) err = cudaStreamSynchronize(stream);
+        if (err != cudaSuccess) { cudaFree(d_lb); cudaFree(d_ref); return err; }
+        if (h_nf != 0) {
+            out_audit->fallback_queries++;
+            continue;
+        }
+
+        if (is_l1) {
+            e4h::k_q8_nibble_screen_dp4a<1, true, true><<<num_blocks, 256, row_smem, stream>>>(
+                w->d_hi, w->d_scales, w->d_r_tilde, w->d_w_hat_norm,
+                wb->d_xq, wb->d_xd, wb->d_xs,
+                wb->d_h_norm, wb->d_h_err_norm, wb->d_h_block_l1,
+                V, D, 1, 1,
+                wb->d_u_buf, d_lb, wb->d_block_top, wb->d_block_lb
+            );
+        } else {
+            e4h::k_q8_nibble_screen_dp4a<1, false, true><<<num_blocks, 256, row_smem, stream>>>(
+                w->d_hi, w->d_scales, w->d_r_tilde, w->d_w_hat_norm,
+                wb->d_xq, wb->d_xd, wb->d_xs,
+                wb->d_h_norm, wb->d_h_err_norm, wb->d_h_block_l1,
+                V, D, 1, 1,
+                wb->d_u_buf, d_lb, wb->d_block_top, wb->d_block_lb
+            );
+        }
+
+        dim3 rgrid(ref_blocks, 1);
+        e4h::k_q8_exact_full_logits<true><<<rgrid, 256, (size_t) D * sizeof(float), stream>>>(
+            nullptr, w->d_hi, w->d_lo, w->d_scales, xq_ptr, V, D, 1, d_ref, nullptr
+        );
+        err = cudaGetLastError();
+        if (err == cudaSuccess) err = cudaMemcpyAsync(h_lb.data(), d_lb, (size_t) V * 4, cudaMemcpyDeviceToHost, stream);
+        if (err == cudaSuccess) err = cudaMemcpyAsync(h_ub.data(), wb->d_u_buf, (size_t) V * 4, cudaMemcpyDeviceToHost, stream);
+        if (err == cudaSuccess) err = cudaMemcpyAsync(h_ref.data(), d_ref, (size_t) V * 4, cudaMemcpyDeviceToHost, stream);
+        if (err == cudaSuccess) err = cudaStreamSynchronize(stream);
+        if (err != cudaSuccess) { cudaFree(d_lb); cudaFree(d_ref); return err; }
+
+        e4h::audit_bounds_accum_query(out_audit, q, V, h_lb.data(), h_ub.data(), h_ref.data());
+    }
+
+    cudaFree(d_lb);
+    cudaFree(d_ref);
+    return cudaSuccess;
 }
 
 } // extern "C"

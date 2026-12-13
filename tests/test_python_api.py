@@ -56,7 +56,8 @@ class TestExact4BitRepo(unittest.TestCase):
         if not lib_path.exists():
             self.skipTest("Shared library not built in this environment")
         lib = Exact4BitHeadLib(lib_path)
-        self.assertEqual(len(lib.available_symbols()), 17)
+        self.assertEqual(len(lib.available_symbols()), 28)
+        self.assertIn("-ftz=false", lib.build_flags())
 
 
 if __name__ == "__main__":

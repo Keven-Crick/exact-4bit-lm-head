@@ -9,6 +9,13 @@
 #include "exact_4bit_head.h"
 #include <math.h>
 #include <float.h>
+#include <limits>
+#include <vector>
+
+#define E4H_CUDA_CHECK_RET(call) do { \
+    cudaError_t _e4h_err = (call); \
+    if (_e4h_err != cudaSuccess) return _e4h_err; \
+} while (0)
 
 namespace e4h {
 
@@ -219,27 +226,29 @@ static __global__ void k_prep_activations(
 
 // Generic Stage-D warp-aggregated candidate filter:
 // Scans U_buf[m, 0..V-1], keeps row i whenever !(U[i] < tau) (conservatively keeps NaNs!).
-// If count > max_cand, sets overflow[m] = 1 (zero host sync).
+// Race-free under the CUDA C++ memory model: overflow[m] is STRICTLY READ-ONLY during this
+// kernel across all thread blocks. Candidate writes are bounded to dst < max_cand while
+// cand_counts[m] accumulates the exact total survivor count via atomicAdd. A NaN threshold
+// exits immediately leaving cand_counts[m] == 0 (< K). The post-filter finalize kernel marks
+// overflow[m] = 1 for any count outside [K, max_cand] (zero host sync).
 static __global__ void k_filter_candidates(
-    const float* __restrict__ u_buf,       // [M, V]
-    const float* __restrict__ thresh,      // [M]
+    const float*   __restrict__ u_buf,     // [M, V]
+    const float*   __restrict__ thresh,    // [M]
     const int32_t* __restrict__ x_nf,      // [M]
     int32_t V,
     int32_t M,
     int32_t max_cand,
-    int32_t* __restrict__ cand_ids,        // [M, max_cand]
-    int32_t* __restrict__ cand_counts,     // [M]
-    int32_t* __restrict__ overflow         // [M]
+    int32_t*       __restrict__ cand_ids,    // [M, max_cand]
+    int32_t*       __restrict__ cand_counts, // [M]
+    const int32_t* __restrict__ overflow     // [M] READ-ONLY during filtering!
 ) {
     const int m = blockIdx.y;
     if (m >= M) return;
     if (x_nf[m] != 0 || overflow[m] != 0) return;
 
     const float tau = thresh[m];
-    if (isnan(tau)) {
-        if (blockIdx.x == 0 && threadIdx.x == 0) overflow[m] = 1;
-        return;
-    }
+    // If tau is NaN, do not emit candidates: cand_counts[m] stays 0 < K, so finalize sets overflow[m] = 1.
+    if (isnan(tau)) return;
 
     const float* um = u_buf + (size_t) m * V;
     int32_t* cids   = cand_ids + (size_t) m * max_cand;
@@ -264,11 +273,66 @@ static __global__ void k_filter_candidates(
                 const int dst  = pos + rank;
                 if (dst < max_cand) {
                     cids[dst] = idx;
-                } else {
-                    atomicExch(&overflow[m], 1);
                 }
             }
         }
+    }
+}
+
+// Host helper for live CUDA actual-bounds audit: compares actual GPU-emitted [L_i, U_i] against
+// exact CUDA reference logits s_i across all V rows for query q_id.
+static inline void audit_bounds_init(e4h_bounds_audit_t* a) {
+    a->total_rows_checked  = 0;
+    a->violations_lower    = 0;
+    a->violations_upper    = 0;
+    a->fallback_queries    = 0;
+    a->min_lower_slack     = std::numeric_limits<double>::infinity();
+    a->min_upper_slack     = std::numeric_limits<double>::infinity();
+    a->min_rel_lower_slack = std::numeric_limits<double>::infinity();
+    a->min_rel_upper_slack = std::numeric_limits<double>::infinity();
+    a->min_lower_query_id  = -1;
+    a->min_lower_row_id    = -1;
+    a->min_upper_query_id  = -1;
+    a->min_upper_row_id    = -1;
+}
+
+static inline void audit_bounds_accum_query(
+    e4h_bounds_audit_t* a,
+    int32_t query_id,
+    int32_t V,
+    const float* h_lb,
+    const float* h_ub,
+    const float* h_ref
+) {
+    for (int32_t row = 0; row < V; ++row) {
+        const float l = h_lb[row];
+        const float u = h_ub[row];
+        const float s = h_ref[row];
+        a->total_rows_checked++;
+        // Non-finite bound conservatively kept as NaN in filter; if reference is finite while bound is NaN,
+        // that triggers conservative retention, not a false discard — still track finite comparison strictly.
+        if (!isfinite(s)) continue;
+        if (!isfinite(l) || !isfinite(u)) continue;
+        const double dl = (double) s - (double) l;
+        const double du = (double) u - (double) s;
+        const double width = (double) u - (double) l;
+        const double denom = (width > 1e-30) ? width : 1e-30;
+        if (l > s) a->violations_lower++;
+        if (u < s) a->violations_upper++;
+        if (dl < a->min_lower_slack) {
+            a->min_lower_slack    = dl;
+            a->min_lower_query_id = query_id;
+            a->min_lower_row_id   = row;
+        }
+        if (du < a->min_upper_slack) {
+            a->min_upper_slack    = du;
+            a->min_upper_query_id = query_id;
+            a->min_upper_row_id   = row;
+        }
+        const double rdl = dl / denom;
+        const double rdu = du / denom;
+        if (rdl < a->min_rel_lower_slack) a->min_rel_lower_slack = rdl;
+        if (rdu < a->min_rel_upper_slack) a->min_rel_upper_slack = rdu;
     }
 }
 
