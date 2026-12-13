@@ -1,0 +1,19 @@
+{
+  "gpu": "NVIDIA GeForce RTX 5070 Ti",
+  "sm": "sm_120",
+  "model": "Inkling-2-Mini",
+  "path": "bf16",
+  "variant": "q4_0_dp4a",
+  "V": 65536, "V_full": 200058, "D": 2304, "M": 1, "K": 1, "peel_k": 0,
+  "pairs": 24, "warmup": 5, "flush_l2_mb": 64, "max_cand": 16384, "slice_policy": "fixed_prefix",
+  "eval_tokens": 128,
+  "baseline_custom_ms": {"p50": 0.3830, "p25": 0.3809, "p75": 0.3830, "bw_gbs": 788.53},
+  "baseline_cublas_ms": {"p50": 0.4198, "p25": 0.4198, "p75": 0.4219, "bw_gbs": 719.30},
+  "ours_ms": {"p50": 0.1638, "p25": 0.1618, "p75": 0.1659, "eff_bw_gbs": 1843.20},
+  "speedup_vs_custom": 2.3375,
+  "speedup_vs_cublas": 2.5625,
+  "survivors_nonfallback": {"n": 123, "p50": 81.0, "p50_pct": 0.1236, "p90": 1014.0, "p99": 11866.8, "max": 13083.0},
+  "fallbacks": 5,
+  "bit_exact_mismatches": 0,
+  "cublas_id_mismatches": 0
+}

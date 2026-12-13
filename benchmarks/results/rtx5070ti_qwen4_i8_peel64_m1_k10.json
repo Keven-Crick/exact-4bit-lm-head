@@ -1,0 +1,19 @@
+{
+  "gpu": "NVIDIA GeForce RTX 5070 Ti",
+  "sm": "sm_120",
+  "model": "Qwen4-35B-A3B",
+  "path": "i8",
+  "variant": "i8_4p4_peel64",
+  "V": 65536, "V_full": 248320, "D": 2048, "M": 1, "K": 10, "peel_k": 64,
+  "pairs": 20, "warmup": 5, "flush_l2_mb": 64,
+  "eval_tokens": 64,
+  "baseline_custom_ms": {"p50": 0.9605, "p25": 0.9605, "p75": 0.9626, "bw_gbs": 140.01},
+  "baseline_cublas_ms": {"p50": 0.9441, "p25": 0.9431, "p75": 0.9480, "bw_gbs": 142.44},
+  "ours_ms": {"p50": 0.7721, "p25": 0.3743, "p75": 1.1305, "eff_bw_gbs": 174.17},
+  "speedup_vs_custom": 1.2440,
+  "speedup_vs_cublas": 1.2228,
+  "survivors": {"p50": 13911.0, "p50_pct": 21.2265, "p90": 15530.6, "p99": 15841.8, "max": 15872.0},
+  "fallbacks": 39,
+  "bit_exact_mismatches": 0,
+  "cublas_id_mismatches": 0
+}

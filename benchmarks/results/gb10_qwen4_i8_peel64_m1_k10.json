@@ -1,0 +1,19 @@
+{
+  "gpu": "NVIDIA GB10",
+  "sm": "sm_121",
+  "model": "Qwen4-35B-A3B",
+  "path": "i8",
+  "variant": "i8_4p4_peel64",
+  "V": 248320, "V_full": 248320, "D": 2048, "M": 1, "K": 10, "peel_k": 64,
+  "pairs": 20, "warmup": 5, "flush_l2_mb": 0,
+  "eval_tokens": 64,
+  "baseline_custom_ms": {"p50": 5.8230, "p25": 5.8044, "p75": 5.9138, "bw_gbs": 87.51},
+  "baseline_cublas_ms": {"p50": 5.5632, "p25": 5.5510, "p75": 5.6625, "bw_gbs": 91.59},
+  "ours_ms": {"p50": 2.0722, "p25": 1.8240, "p75": 7.1197, "eff_bw_gbs": 245.90},
+  "speedup_vs_custom": 2.8100,
+  "speedup_vs_cublas": 2.6847,
+  "survivors": {"p50": 29446.0, "p50_pct": 11.8581, "p90": 56040.4, "p99": 63416.3, "max": 63839.0},
+  "fallbacks": 20,
+  "bit_exact_mismatches": 0,
+  "cublas_id_mismatches": 0
+}

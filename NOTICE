@@ -1,0 +1,9 @@
+exact-4bit-lm-head
+Copyright 2026 Keven Crick
+
+This software is licensed under the Apache License, Version 2.0.
+
+Related prior work cited and compared in accompanying benchmarks and paper:
+- bbopen/exact-lm-head (Apache-2.0, Dec 2026): bit-exact INT8 bound-pruned LM head screening
+  and contiguous block-max fusion.
+- Higham (2002), Accuracy and Stability of Numerical Algorithms, 2nd ed., SIAM.

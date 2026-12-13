@@ -1,0 +1,19 @@
+{
+  "gpu": "NVIDIA GB10",
+  "sm": "sm_121",
+  "model": "Inkling-2-Mini",
+  "path": "q8",
+  "variant": "q8_0_4p4_cs",
+  "V": 200058, "V_full": 200058, "D": 2304, "M": 1, "K": 10, "peel_k": 0,
+  "pairs": 20, "warmup": 5, "flush_l2_mb": 0,
+  "eval_tokens": 128,
+  "baseline_custom_ms": {"p50": 5.0913, "p25": 5.0853, "p75": 5.1508, "bw_gbs": 96.19},
+  "baseline_cublas_ms": {"p50": 0.0000, "p25": 0.0000, "p75": 0.0000, "bw_gbs": 0.00},
+  "ours_ms": {"p50": 1.7498, "p25": 1.6203, "p75": 3.1027, "eff_bw_gbs": 279.88},
+  "speedup_vs_custom": 2.9096,
+  "speedup_vs_cublas": 0.0000,
+  "survivors": {"p50": 6087.0, "p50_pct": 3.0426, "p90": 20948.0, "p99": 29903.3, "max": 32270.0},
+  "fallbacks": 29,
+  "bit_exact_mismatches": 0,
+  "cublas_id_mismatches": 0
+}
