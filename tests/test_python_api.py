@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import re
+import statistics
 import sys
 import unittest
 from pathlib import Path
@@ -50,6 +51,36 @@ class TestExact4BitRepo(unittest.TestCase):
                                 "arm_C_orth_maxlb", "arm_D_orth_exactleader"):
                         if arm in ab:
                             self.assertEqual(ab[arm]["mismatches"], 0, f"Mismatch in {fp.name}:{name}:{arm}")
+
+    def test_table2_audit_sum_and_table6_pooled_median_bounds(self) -> None:
+        res_dir = REPO_ROOT / "benchmarks" / "results"
+        audit_files = sorted(res_dir.glob("audit_cuda_*.json"))
+        self.assertEqual(len(audit_files), 14)
+        total_rows = 0
+        for fp in audit_files:
+            d = json.loads(fp.read_text())
+            self.assertEqual(int(d["total_rows_checked"]), int(d["V"]) * int(d["N_queries"]), fp.name)
+            self.assertEqual(int(d["violations_lower"]), 0, fp.name)
+            self.assertEqual(int(d["violations_upper"]), 0, fp.name)
+            total_rows += int(d["total_rows_checked"])
+        self.assertEqual(total_rows, 860_885_760)
+
+        for fn, d_key, s_key in (
+            ("e2e_unseen512_qwen4.json", "dense_head_ms", "screen_head_ms"),
+            ("e2e_unseen512_inkling2.json", "dense_ms", "screen_ms"),
+        ):
+            data = json.loads((res_dir / fn).read_text())
+            recs = data["records"]
+            self.assertEqual(len(recs), 512)
+            self.assertEqual(int(data["token_mismatches"]), 0)
+            self.assertEqual(int(data["score_bit_mismatches"]), 0)
+            genres = sorted({r["genre"] for r in recs})
+            self.assertEqual(genres, ["code", "json", "math", "prose"])
+            for metric in (d_key, s_key, "raw_surv"):
+                pooled_med = statistics.median(r[metric] for r in recs)
+                genre_meds = [statistics.median(r[metric] for r in recs if r["genre"] == g) for g in genres]
+                self.assertGreaterEqual(pooled_med, min(genre_meds), f"{fn}:{metric}")
+                self.assertLessEqual(pooled_med, max(genre_meds), f"{fn}:{metric}")
 
     def test_shared_library_abi_if_built(self) -> None:
         lib_path = REPO_ROOT / "build" / "libexact_4bit_head.so"

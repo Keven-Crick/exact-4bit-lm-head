@@ -1,7 +1,7 @@
 {
   "artifact": "exact-4bit-lm-head",
-  "version": "v3",
-  "date_utc": "2026-12-13",
+  "version": "v3.1",
+  "date_utc": "2026-12-14",
   "license": "Apache-2.0",
   "compiler_flags": {
     "gb10_sm121": "-O3 -std=c++17 -arch=sm_121 -ftz=false --fmad=true -Xcompiler -fPIC -lineinfo (CUDA 13.0)",

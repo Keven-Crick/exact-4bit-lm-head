@@ -2,7 +2,7 @@
 
 **Certified 4-Bit Screening for Bit-Exact Large-Vocabulary LM Heads on NVIDIA Blackwell GPUs (`sm_120` / `sm_121`)**
 
-Author: **Keven Crick** · License: **Apache-2.0** (verbatim canonical `LICENSE` + `NOTICE`) · Release: **v3**
+Author: **Keven Crick** · License: **Apache-2.0** (verbatim canonical `LICENSE` + `NOTICE`) · Release: **v3.1**
 
 ---
 
@@ -12,7 +12,7 @@ Large-vocabulary autoregressive language models (`V = 200K–248K`) spend substa
 
 Recent systems ([SpecPilot](https://arxiv.org/pdf/2611.02501), Triton INT8 certified LM head on H100; [`bbopen/exact-lm-head`](https://github.com/bbopen/exact-lm-head), CUDA INT8 certified LM head on GB10) demonstrated exact 8-bit Cauchy–Schwarz screening on BF16 heads, building on exact inner-product pruning foundations such as [FEXIPRO (SIGMOD 2017)](https://doi.org/10.1145/3035918.3064009). Under its greedy per-row INT4 configuration, `exact-lm-head` observed candidate flooding (`48.3%–90.0%` vocabulary retained on Inkling-2-Mini, with `93.8%–100%` query overflow frequency against a 4,096-candidate buffer).
 
-This Apache-2.0 repository (`v3`) and accompanying paper isolate why greedy 4-bit screening flooded, verify a complete finite-precision binary32 rounding proof, and provide a race-free CUDA C++17 library alongside standalone Lean 4 proofs (`proofs/ExactLeader.lean`, `41` axiom-audited theorems, `0 sorry`, `0` custom axioms, exact SHA-256 `c20eefca32a23a20be2c5f7d85873cf355508d83bc551f27f70cdb9538e74e5b` matching `proofs/verify.log`):
+This Apache-2.0 repository (`v3.1`) and accompanying paper isolate why greedy 4-bit screening flooded, verify a complete finite-precision binary32 rounding proof, and provide a race-free CUDA C++17 library alongside standalone Lean 4 proofs (`proofs/ExactLeader.lean`, `41` axiom-audited theorems, `0 sorry`, `0` custom axioms, exact SHA-256 `c20eefca32a23a20be2c5f7d85873cf355508d83bc551f27f70cdb9538e74e5b` matching `proofs/verify.log`):
 
 1. **Controlled `238.7×` Candidate Collapse & `0.626%` Oracle-Gap Diagnostic:** On 128 captured `Qwen4-35B-A3B-Heretic` (`248,320 × 2,048`) states under a fixed group-of-32 symmetric INT4 proxy (`d = fp16(amax/7)`, Q4_0-style nibble layout), evaluating a single exact leader row (`4 KiB`) and pruning against the safe threshold `T = max(max_i L_i, s_j)` reduces median candidates from `182,814.5` to `766.0` (`238.7×`, `0/128` missed winners) — within **`7.98` rows (`0.626%`)** of the fixed-bound offline oracle floor (`1,275.48` vs `1,283.47` mean rows; `0.016` rows / `0.007%` on `Inkling-2-Mini`, `200,058 × 2,304`).
 2. **Race-Free CUDA C++17 Kernels (`csrc/`) & `860.9M`-Row Live CUDA Bounds Audit:**
@@ -21,11 +21,13 @@ This Apache-2.0 repository (`v3`) and accompanying paper isolate why greedy 4-bi
    - **Path 2 (`Q8_0(g=32) -> 4+4 lossless nibble-split`):** **`0.00%` extra weight-plane bytes** (`16B hi + 2B fp16 scale` on Stage 1, `16B lo` on Plane B), plus `8V` allocated norm bytes (`+0.37%` Qwen4 / `+0.33%` Inkling; `E4H_RAD_L1_NO_RES_NORM` skips `r_tilde` reads while retaining `w_hat_norm` for DP4A activation error).
    - **Path 3 (`Per-Row INT8 -> 4+4 + Peel-64`):** Persistent overhead `44V + D + 256` bytes (**`2.1447%`** Qwen4 full / **`1.9070%`** Inkling full; `2.1460%` / `1.9081%` on 65,536-row prefixes), with full-domain binary32 pre-cancellation slack.
    - **Race-Free Filter & 70/70 Stress Suite (`sm_120` & `sm_121`):** `k_filter_candidates` keeps `overflow[m]` strictly `const` (read-only) across blocks; post-filter `k_finalize_stats` marks any total count outside `[K, max_cand]`. All 70 stress regressions (multi-block `cap-1/cap/cap+1`, mixed normal+overflow batch, BF16-rounded tie `(1,0)` vs `(1,2^-10)`, `K > num_seed_blocks`, `K=1/10/64`, dual-stream concurrency, flooded latency timing) pass with `0` failures.
-   - **Live CUDA Actual-Bounds Audit:** `860,888,064` GPU-emitted `[L_i, U_i]` rows audited directly against the exact dense CUDA kernels across all 3 paths and both models — **`0` lower violations, `0` upper violations**.
+   - **Live CUDA Actual-Bounds Audit:** `860,885,760` (`860.9M`) GPU-emitted `[L_i, U_i]` rows audited across 14 live runs directly against the exact dense CUDA kernels across all 3 paths and both models — **`0` lower violations, `0` upper violations**.
 
 ---
 
 ## Matched 3-Way SpecPilot Comparison (GB10 `sm_121`, Randomized 24-Round, Same FP32 Contract)
+
+**Headline Qwen4 interaction (`M=1`, cap `16,384`):** Adding one exact leader leaves SpecPilot-style INT8 unchanged (`2.228 -> 2.229 ms`, `0/512` fallbacks), while accelerating Grouped INT4 **`3.86×`** (`5.740 -> 1.488 ms`) and slashing fallbacks **`258/512 -> 1/512`**.
 
 | Model | Config (`M`, cap) | Dense Ref (ms) | SpecPilot-INT8 `max(lb)` (`+50.4%`) | Grouped Q4 `max(lb)` (`+28.3%`) | **Ours: Grouped Q4 `exact_leader` (`+28.3%`)** | Ours vs Dense / INT8 |
 |---|---|---:|---:|---:|---:|---:|

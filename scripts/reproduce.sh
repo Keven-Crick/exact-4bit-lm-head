@@ -50,8 +50,49 @@ else
   echo "  (lean binary not in PATH; verified exact SHA-256 against proofs/verify.log)"
 fi
 
-echo "[5/6] Running Python ABI, sanitization, and JSON integrity tests..."
+echo "[5/6] Running Python ABI, sanitization, JSON integrity, and Table 2/Table 6 mathematical assertions..."
 python3 -m unittest -v tests/test_python_api.py
+python3 - <<'PY'
+import json
+import statistics
+from pathlib import Path
+
+res = Path("benchmarks/results")
+
+# Table 2: verify exact live CUDA audit row sum across all 14 audit_cuda_*.json files
+audit_files = sorted(res.glob("audit_cuda_*.json"))
+assert len(audit_files) == 14, f"Expected 14 live CUDA audit JSONs, found {len(audit_files)}"
+total_rows = 0
+for fp in audit_files:
+    d = json.loads(fp.read_text())
+    expected = int(d["V"]) * int(d["N_queries"])
+    assert int(d["total_rows_checked"]) == expected, f"Row count mismatch in {fp.name}"
+    assert int(d["violations_lower"]) == 0 and int(d["violations_upper"]) == 0, f"Violation in {fp.name}"
+    total_rows += int(d["total_rows_checked"])
+assert total_rows == 860_885_760, f"Table 2 audit sum mismatch: got {total_rows}, expected 860885760"
+
+# Table 6: verify pooled median lies within [min(genre medians), max(genre medians)]
+for fn, d_key, s_key in [
+    ("e2e_unseen512_qwen4.json", "dense_head_ms", "screen_head_ms"),
+    ("e2e_unseen512_inkling2.json", "dense_ms", "screen_ms"),
+]:
+    data = json.loads((res / fn).read_text())
+    recs = data["records"]
+    assert len(recs) == 512, f"Expected 512 records in {fn}, got {len(recs)}"
+    assert int(data["token_mismatches"]) == 0 and int(data["score_bit_mismatches"]) == 0, f"Mismatch in {fn}"
+    genres = sorted({r["genre"] for r in recs})
+    assert genres == ["code", "json", "math", "prose"], f"Unexpected genres in {fn}: {genres}"
+    for metric in (d_key, s_key, "raw_surv"):
+        pooled_med = statistics.median(r[metric] for r in recs)
+        genre_meds = [statistics.median(r[metric] for r in recs if r["genre"] == g) for g in genres]
+        assert min(genre_meds) <= pooled_med <= max(genre_meds), (
+            f"Table 6 pooled-median bound violated in {fn} ({metric}): "
+            f"pooled={pooled_med}, genre_meds={genre_meds}"
+        )
+
+print(f"  Table 2 live CUDA audit sum verified: {total_rows:,} rows (14 JSONs, 0 violations)")
+print("  Table 6 pooled-median bounds verified across all 4 genres for Qwen4 & Inkling (512 tok/model)")
+PY
 
 echo "[6/6] Regenerating publication vector figures from benchmarks/results/*.json..."
 if python3 -c "import matplotlib" 2>/dev/null; then
