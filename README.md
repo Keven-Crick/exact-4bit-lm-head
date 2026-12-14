@@ -2,7 +2,7 @@
 
 **Certified 4-Bit Screening for Bit-Exact Large-Vocabulary LM Heads on NVIDIA Blackwell GPUs (`sm_120` / `sm_121`)**
 
-Author: **Keven Crick** · License: **Apache-2.0** (verbatim canonical `LICENSE` + `NOTICE`) · Release: **v3.1**
+Author: **Keven Crick** · License: **Apache-2.0** (verbatim canonical `LICENSE` + `NOTICE`) · Repository: [`github.com/Keven-Crick/exact-4bit-lm-head`](https://github.com/Keven-Crick/exact-4bit-lm-head) · Paper PDF: [`v1.0.0` Release](https://github.com/Keven-Crick/exact-4bit-lm-head/releases/download/v1.0.0/Exact-4Bit-LM-Head-Keven-Crick.pdf)
 
 ---
 
