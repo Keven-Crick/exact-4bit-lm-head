@@ -1,5 +1,14 @@
 # exact-4bit-lm-head
 
+> [!WARNING]
+> **Correctness notice · v1.0.0 · December 14, 2026**
+>
+> Avoid the optional `E4H_ENC_GGML_Q4_0` encoder for exact screening in v1.0.0. When opposite-sign weights tie for the largest magnitude in a group, some lanes can use a different scale from the one stored. The resulting error bound can discard the true winner. On a constructed two-row input on NVIDIA GB10, the released code returned row 1 (score 0.5) instead of row 0 (score 1.0) in both FP32 and DP4A screening.
+>
+> **If you used that encoder:** do not reuse its cached codes, scales or bounds. Use dense reference scoring or repack from the original BF16 weights with the default `E4H_ENC_ABSMAX_DIV7` encoder. A runtime update alone cannot repair an old pack.
+>
+> The default passed the targeted GB10 tie checks. An unreleased fix passed those checks and four GB10 fixture audits (both encoders × both modes; 131,072 row-query checks each, no interval violations or fallbacks). These results do not establish general correctness. Real-workload prevalence, the corrected full regression suite, real-weight re-audits and RTX 5070 Ti confirmation remain unverified. The original benchmarks and proof are historical; the selection theorem assumes valid bounds.
+
 **Certified 4-Bit Screening for Bit-Exact Large-Vocabulary LM Heads on NVIDIA Blackwell GPUs (`sm_120` / `sm_121`)**
 
 Author: **Keven Crick** · License: **Apache-2.0** (verbatim canonical `LICENSE` + `NOTICE`) · Repository: [`github.com/Keven-Crick/exact-4bit-lm-head`](https://github.com/Keven-Crick/exact-4bit-lm-head) · Paper PDF: [`v1.0.0` Release](https://github.com/Keven-Crick/exact-4bit-lm-head/releases/download/v1.0.0/Exact-4Bit-LM-Head-Keven-Crick.pdf)
@@ -16,12 +25,12 @@ This Apache-2.0 repository (`v3.1`) and accompanying paper isolate why greedy 4-
 
 1. **Controlled `238.7×` Candidate Collapse & `0.626%` Oracle-Gap Diagnostic:** On 128 captured `Qwen4-35B-A3B-Heretic` (`248,320 × 2,048`) states under a fixed group-of-32 symmetric INT4 proxy (`d = fp16(amax/7)`, Q4_0-style nibble layout), evaluating a single exact leader row (`4 KiB`) and pruning against the safe threshold `T = max(max_i L_i, s_j)` reduces median candidates from `182,814.5` to `766.0` (`238.7×`, `0/128` missed winners) — within **`7.98` rows (`0.626%`)** of the fixed-bound offline oracle floor (`1,275.48` vs `1,283.47` mean rows; `0.016` rows / `0.007%` on `Inkling-2-Mini`, `200,058 × 2,304`).
 2. **Race-Free CUDA C++17 Kernels (`csrc/`) & `860.9M`-Row Live CUDA Bounds Audit:**
-   - **Path 1 (`BF16 -> group-32 INT4 + exact_leader`):** Supports both `E4H_ENC_ABSMAX_DIV7` (`d = fp16(amax/7)`) and `E4H_ENC_GGML_Q4_0` (`d = fp16(signed_max/-8)` reference encoder from `ggml`). Persistent overhead: `+28.32%` Qwen4 / `+28.30%` Inkling (`288.1 MB` / `260.9 MB`). Rejects unsupported `E4H_Q4_FP32` requests with `M > 1` (`cudaErrorInvalidValue`).
+   - **Path 1 (`BF16 -> group-32 INT4 + exact_leader`):** Use `E4H_ENC_ABSMAX_DIV7` (`d = fp16(amax/7)`) instead of the affected optional `E4H_ENC_GGML_Q4_0` in v1.0.0. Persistent overhead: `+28.32%` Qwen4 / `+28.30%` Inkling (`288.1 MB` / `260.9 MB`). Rejects unsupported `E4H_Q4_FP32` requests with `M > 1` (`cudaErrorInvalidValue`).
    - **Matched SpecPilot-Style INT8 Screen (`csrc/path1_bf16_i8_screen.cu`):** Per-row symmetric INT8 certified BF16 screen (`+50.4%` persistent VRAM) under the identical FP32 scoring contract, filter, and exact BF16 rescoring path.
    - **Path 2 (`Q8_0(g=32) -> 4+4 lossless nibble-split`):** **`0.00%` extra weight-plane bytes** (`16B hi + 2B fp16 scale` on Stage 1, `16B lo` on Plane B), plus `8V` allocated norm bytes (`+0.37%` Qwen4 / `+0.33%` Inkling; `E4H_RAD_L1_NO_RES_NORM` skips `r_tilde` reads while retaining `w_hat_norm` for DP4A activation error).
    - **Path 3 (`Per-Row INT8 -> 4+4 + Peel-64`):** Persistent overhead `44V + D + 256` bytes (**`2.1447%`** Qwen4 full / **`1.9070%`** Inkling full; `2.1460%` / `1.9081%` on 65,536-row prefixes), with full-domain binary32 pre-cancellation slack.
-   - **Race-Free Filter & 70/70 Stress Suite (`sm_120` & `sm_121`):** `k_filter_candidates` keeps `overflow[m]` strictly `const` (read-only) across blocks; post-filter `k_finalize_stats` marks any total count outside `[K, max_cand]`. All 70 stress regressions (multi-block `cap-1/cap/cap+1`, mixed normal+overflow batch, BF16-rounded tie `(1,0)` vs `(1,2^-10)`, `K > num_seed_blocks`, `K=1/10/64`, dual-stream concurrency, flooded latency timing) pass with `0` failures.
-   - **Live CUDA Actual-Bounds Audit:** `860,885,760` (`860.9M`) GPU-emitted `[L_i, U_i]` rows audited across 14 live runs directly against the exact dense CUDA kernels across all 3 paths and both models — **`0` lower violations, `0` upper violations**.
+   - **Historical v1.0.0 Filter & 70/70 Stress Suite (`sm_120` & `sm_121`):** `k_filter_candidates` keeps `overflow[m]` strictly `const` (read-only) across blocks; post-filter `k_finalize_stats` marks any total count outside `[K, max_cand]`. All 70 stress regressions (multi-block `cap-1/cap/cap+1`, mixed normal+overflow batch, BF16-rounded tie `(1,0)` vs `(1,2^-10)`, `K > num_seed_blocks`, `K=1/10/64`, dual-stream concurrency, flooded latency timing) pass with `0` failures.
+   - **Historical v1.0.0 CUDA audit:** `860,885,760` (`860.9M`) GPU-emitted `[L_i, U_i]` rows audited across 14 live runs directly against the exact dense CUDA kernels across all 3 paths and both models — **`0` lower violations, `0` upper violations** on those inputs. The two optional-encoder runs (229,569,536 checks) are not validation of the fix. The signed-tie counterexample above was not covered.
 
 ---
 
