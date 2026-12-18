@@ -21,12 +21,5 @@
     "formal verification"
   ],
   "license": "apache-2.0",
-  "access_right": "open",
-  "related_identifiers": [
-    {
-      "identifier": "https://github.com/Keven-Crick/certify-or-refine-exact-screening",
-      "relation": "isRelatedTo",
-      "scheme": "url"
-    }
-  ]
+  "access_right": "open"
 }
