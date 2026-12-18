@@ -94,12 +94,10 @@ __global__ void k_pack_bf16_q4(
         if (!isfinite(wv) || fabsf(wv) > E4H_MAX_SAFE_W_ABS) row_nf = 1;
 
         float amax = fabsf(wv);
-        float smax = wv;
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
             float oa = __shfl_xor_sync(0xFFFFFFFFu, amax, off);
-            float os = __shfl_xor_sync(0xFFFFFFFFu, smax, off);
-            if (oa > amax) { amax = oa; smax = os; }
+            if (oa > amax) amax = oa;
         }
 
         __half d_h;
@@ -107,6 +105,13 @@ __global__ void k_pack_bf16_q4(
         int32_t q = 0;
         if constexpr (GGML_ENC) {
             // ggml quantize_row_q4_0_ref: d = signed_max_abs / -8.0f, u = clamp(trunc(w/d + 8.5f), 0, 15)
+            // Strict > in the scalar scan keeps the first maximum by index.
+            // XOR reduction gives the same magnitude but not the same sign on ties.
+            // Select one original lane BEFORE quantization and both norm calculations.
+            const unsigned tied = __ballot_sync(0xFFFFFFFFu, fabsf(wv) == amax);
+            const int first = tied ? __ffs(tied) - 1 : 0; // nonfinite rows fall back
+            const float selected = __shfl_sync(0xFFFFFFFFu, wv, first);
+            const float smax = selected == 0.0f ? 0.0f : selected;
             d_h = __float2half_rn(smax / -8.0f);
             d_f = __half2float(d_h);
             if (d_f != 0.0f && isfinite(wv)) {

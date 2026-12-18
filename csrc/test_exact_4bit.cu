@@ -1091,12 +1091,93 @@ static int test_adversarial_regressions() {
     return fails;
 }
 
-int main() {
+// Reproduce V=2 exactly; also audit every ordered placement of +1 and -1
+// against every -e_j in one matrix. Check scale sign, not just containment:
+// broadcasting lane 0's XOR winner is consistent but not first-index ggml.
+static int test_q4_signed_ties() {
+    constexpr int D = 32;
+    int fails = 0;
+    for (int V : {2, D * (D - 1)}) {
+        const int nq = V == 2 ? 1 : D;
+        std::vector<__nv_bfloat16> hw(V * D, __float2bfloat16(0.f));
+        std::vector<float> hx(nq * D, 0.f), expected(V);
+        if (V == 2) {
+            hw[0] = __float2bfloat16(1.f);
+            hw[1] = __float2bfloat16(-1.f);
+            hw[D+1] = __float2bfloat16(-0.5f);
+            expected[0] = -0.125f; expected[1] = 0.0625f;
+            hx[1] = -1.f;
+        } else {
+            int r = 0;
+            for (int i = 0; i < D; ++i) {
+                hx[i*D+i] = -1.f;
+                for (int j = 0; j < D; ++j) if (i != j) {
+                    hw[r*D+i] = __float2bfloat16(1.f);
+                    hw[r*D+j] = __float2bfloat16(-1.f);
+                    expected[r++] = i < j ? -0.125f : 0.125f;
+                }
+            }
+        }
+        __nv_bfloat16* dw = nullptr;
+        float *dx = nullptr, *dv = nullptr;
+        int32_t *di = nullptr, *df = nullptr;
+        CHECK_CUDA(cudaMalloc(&dw, hw.size()*sizeof(*dw)));
+        CHECK_CUDA(cudaMalloc(&dx, hx.size()*sizeof(*dx)));
+        CHECK_CUDA(cudaMalloc(&dv, sizeof(*dv)));
+        CHECK_CUDA(cudaMalloc(&di, sizeof(*di)));
+        CHECK_CUDA(cudaMalloc(&df, sizeof(*df)));
+        CHECK_CUDA(cudaMemcpy(dw, hw.data(), hw.size()*sizeof(*dw), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(dx, hx.data(), hx.size()*sizeof(*dx), cudaMemcpyHostToDevice));
+        e4h_work_buffer_t wb{};
+        CHECK_CUDA(e4h_work_buffer_create(&wb, V, D, 1, V));
+        for (auto enc : {E4H_ENC_GGML_Q4_0, E4H_ENC_ABSMAX_DIV7}) {
+            e4h_bf16_q4_weights_t w{};
+            CHECK_CUDA(e4h_pack_bf16_q4_ex(dw, V, D, enc, &w, 0));
+            int bad_scale = 0;
+            if (enc == E4H_ENC_GGML_Q4_0) {
+                std::vector<__half> scales(V);
+                CHECK_CUDA(cudaMemcpy(scales.data(), w.d_q4_scales, V*sizeof(__half), cudaMemcpyDeviceToHost));
+                for (int r = 0; r < V; ++r) bad_scale += __half2float(scales[r]) != expected[r];
+            }
+            for (auto mode : {E4H_Q4_FP32, E4H_Q4_DP4A}) {
+                e4h_bounds_audit_t a{};
+                CHECK_CUDA(e4h_bf16_q4_audit_bounds(&w, dx, nq, mode, &a, &wb, 0));
+                int bad = w.has_nonfinite || bad_scale || a.total_rows_checked != V*nq ||
+                          a.fallback_queries || a.violations_lower || a.violations_upper;
+                int32_t id = -1, fb = -1;
+                float val = 0.f;
+                if (V == 2) {
+                    CHECK_CUDA(e4h_bf16_q4_forward(&w, dx, 1, 1, mode, 1, dv, di, nullptr, df, &wb, 0));
+                    CHECK_CUDA(cudaMemcpy(&id, di, sizeof(id), cudaMemcpyDeviceToHost));
+                    CHECK_CUDA(cudaMemcpy(&val, dv, sizeof(val), cudaMemcpyDeviceToHost));
+                    CHECK_CUDA(cudaMemcpy(&fb, df, sizeof(fb), cudaMemcpyDeviceToHost));
+                    bad |= id != 0 || val != 1.f || fb != 0;
+                }
+                printf("[%s] signed-tie V=%d enc=%d mode=%d rows=%lld bad_scale=%d lower=%lld upper=%lld",
+                       bad ? "FAIL" : "PASS", V, int(enc), int(mode), (long long)a.total_rows_checked,
+                       bad_scale, (long long)a.violations_lower, (long long)a.violations_upper);
+                if (V == 2) printf(" id=%d score=%g fallback=%d", id, val, fb);
+                printf("\n");
+                fails += bad;
+            }
+            e4h_free_bf16_q4(&w);
+        }
+        e4h_work_buffer_destroy(&wb);
+        CHECK_CUDA(cudaFree(df)); CHECK_CUDA(cudaFree(di)); CHECK_CUDA(cudaFree(dv));
+        CHECK_CUDA(cudaFree(dx)); CHECK_CUDA(cudaFree(dw));
+    }
+    return fails;
+}
+
+int main(int argc, char** argv) {
+    if (argc > 1 && (argc != 2 || strcmp(argv[1], "--q4-ties") != 0)) return 2;
     cudaDeviceProp prop;
     CHECK_CUDA(cudaGetDeviceProperties(&prop, 0));
     printf("exact_4bit_test on %s (sm_%d%d) | flags: %s\n",
            prop.name, prop.major, prop.minor, e4h_build_flags());
     int fails = 0;
+    fails += test_q4_signed_ties();
+    if (argc == 2) return fails == 0 ? 0 : 1;
     fails += test_filter_and_boundary_stress();
     fails += test_path1_suite();
     fails += test_path2_suite();

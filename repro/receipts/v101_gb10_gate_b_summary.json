@@ -1,0 +1,49 @@
+{
+  "release_version": "1.0.1",
+  "gate": "Gate B (exact_4bit_test)",
+  "device": "NVIDIA GB10",
+  "arch": "sm_121",
+  "cuda_version": "13.0.88",
+  "build_flags": "-O3 -std=c++17 -arch=sm_121 -ftz=false --fmad=true -Xcompiler -fPIC -lineinfo",
+  "exit_code": 0,
+  "total_passes": 78,
+  "total_failures": 0,
+  "total_skips": 0,
+  "original_suite_passes": 70,
+  "signed_tie_passes": 8,
+  "signed_tie_cases": [
+    {"V": 2, "enc": "E4H_ENC_GGML_Q4_0", "mode": "E4H_Q4_DP4A", "rows": 2, "bad_scale": 0, "lower_violations": 0, "upper_violations": 0, "winner_id": 0, "winner_score": 1.0, "fallback": 0, "status": "PASS"},
+    {"V": 2, "enc": "E4H_ENC_GGML_Q4_0", "mode": "E4H_Q4_FP32", "rows": 2, "bad_scale": 0, "lower_violations": 0, "upper_violations": 0, "winner_id": 0, "winner_score": 1.0, "fallback": 0, "status": "PASS"},
+    {"V": 2, "enc": "E4H_ENC_ABSMAX_DIV7", "mode": "E4H_Q4_DP4A", "rows": 2, "bad_scale": 0, "lower_violations": 0, "upper_violations": 0, "winner_id": 0, "winner_score": 1.0, "fallback": 0, "status": "PASS"},
+    {"V": 2, "enc": "E4H_ENC_ABSMAX_DIV7", "mode": "E4H_Q4_FP32", "rows": 2, "bad_scale": 0, "lower_violations": 0, "upper_violations": 0, "winner_id": 0, "winner_score": 1.0, "fallback": 0, "status": "PASS"},
+    {"V": 992, "enc": "E4H_ENC_GGML_Q4_0", "mode": "E4H_Q4_DP4A", "rows": 31744, "bad_scale": 0, "lower_violations": 0, "upper_violations": 0, "status": "PASS"},
+    {"V": 992, "enc": "E4H_ENC_GGML_Q4_0", "mode": "E4H_Q4_FP32", "rows": 31744, "bad_scale": 0, "lower_violations": 0, "upper_violations": 0, "status": "PASS"},
+    {"V": 992, "enc": "E4H_ENC_ABSMAX_DIV7", "mode": "E4H_Q4_DP4A", "rows": 31744, "bad_scale": 0, "lower_violations": 0, "upper_violations": 0, "status": "PASS"},
+    {"V": 992, "enc": "E4H_ENC_ABSMAX_DIV7", "mode": "E4H_Q4_FP32", "rows": 31744, "bad_scale": 0, "lower_violations": 0, "upper_violations": 0, "status": "PASS"}
+  ],
+  "live_bounds_audit_summaries": {
+    "path1": {"dp4a_min_u": 0.8462, "fp32_min_u": 0.7937, "ggml_min_u": 0.7393, "violations": 0},
+    "path2": {"cs_min_u": 95.45, "l1_min_u": 120.8, "violations": 0},
+    "path3": {"p0_min_u": 158.2, "p64_min_u": 36.91, "violations": 0}
+  },
+  "patched_source_sha256": {
+    "Makefile": "bb6aa82760eb78d6f4b3c721067153dbe9c390d44b303be55f9b5047a00c16fb",
+    "csrc/bench_exact_4bit.cu": "633c7a40dad6669b59b5ebdcf7303d2237fb837090f7475ea0f24b9afad0316c",
+    "csrc/common.cuh": "49a21ecd4362e7ca9e645be57369318282c41e35b1ccec2d1e57a42f31c57e44",
+    "csrc/exact_4bit_head.h": "235b4afeaa1f43300c91e4518e026e0560255fe4316946f6c54fcaa20d5fdd07",
+    "csrc/path1_bf16_i8_screen.cu": "40216bab97816d9a837cc3558065b5aa9dd686c26734720b4470fc464ea54553",
+    "csrc/path1_bf16_q4.cu": "d345cf42b0734e8b183b9fa7c3e5eed7ed64244ea699f49b8d0ca10ddaf375c9",
+    "csrc/path2_q8_nibble.cu": "82257711e8d8dffd5ec9dc9ce6340cc2571bf17243bf92a0d00b3f1ae1fd5d7d",
+    "csrc/path3_i8_peel.cu": "26bc6d4ccca93920ae9d98356c734909bf0a1140aac166f8715371f4f05f2420",
+    "csrc/test_exact_4bit.cu": "b3228f71c18cd399b404e802ed972b47adeaebcab923d7704054a21c9cdf82d7",
+    "csrc/workspace.cu": "b235b535536debd9d8bbbc27c1431e520cbc8acf713ee23d0e41cd88a29e7569",
+    "benchmarks/MANIFEST.json": "39a9dfa0d059787126a7ecbc6e18c2c4001c738aa73431f7762528dc42fec869",
+    "scripts/generate_fixture.py": "fcb01c8776895d66d377fa687c34d889f0916293609d7323a391b51be7530930"
+  },
+  "binary_sha256": {
+    "candidate/build/exact_4bit_bench": "6bc993934d5d00bf48eed7c274496e7a4567a52fce535a9397c7f1ccdcf19f9a",
+    "candidate/build/exact_4bit_test": "3d1590db731ee22a8aad6258a47a23559db24df6a64210df6fd4e4a478462ab6",
+    "candidate/build/libexact_4bit_head.so": "5993c515c1c55f0aeef0a4e43c0e22104c97fdfcb7e7b0dc77e3044a286fe50d",
+    "control/build/libexact_4bit_head.so": "2e2d6459ba1dd577b603ca30b1f144bcce95f467f7c15c1e498d13ba09def259"
+  }
+}

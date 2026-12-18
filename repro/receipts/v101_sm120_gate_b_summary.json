@@ -1,0 +1,135 @@
+{
+  "release_version": "1.0.1",
+  "gate": "Gate B (exact_4bit_test)",
+  "device": "NVIDIA GeForce RTX 5070 Ti",
+  "arch": "sm_120",
+  "sms": 70,
+  "cuda_compiler_version": 13000,
+  "build_flags": "-O3 -std=c++17 -arch=sm_120 -ftz=false --fmad=true",
+  "exit_code": 0,
+  "total_passes": 78,
+  "total_failures": 0,
+  "total_skips": 0,
+  "original_suite_passes": 70,
+  "signed_tie_passes": 8,
+  "signed_tie_cases": [
+    {
+      "V": 2,
+      "enc": "E4H_ENC_GGML_Q4_0",
+      "mode": "E4H_Q4_DP4A",
+      "rows": 2,
+      "bad_scale": 0,
+      "lower_violations": 0,
+      "upper_violations": 0,
+      "winner_id": 0,
+      "winner_score": 1.0,
+      "fallback": 0,
+      "status": "PASS"
+    },
+    {
+      "V": 2,
+      "enc": "E4H_ENC_GGML_Q4_0",
+      "mode": "E4H_Q4_FP32",
+      "rows": 2,
+      "bad_scale": 0,
+      "lower_violations": 0,
+      "upper_violations": 0,
+      "winner_id": 0,
+      "winner_score": 1.0,
+      "fallback": 0,
+      "status": "PASS"
+    },
+    {
+      "V": 2,
+      "enc": "E4H_ENC_ABSMAX_DIV7",
+      "mode": "E4H_Q4_DP4A",
+      "rows": 2,
+      "bad_scale": 0,
+      "lower_violations": 0,
+      "upper_violations": 0,
+      "winner_id": 0,
+      "winner_score": 1.0,
+      "fallback": 0,
+      "status": "PASS"
+    },
+    {
+      "V": 2,
+      "enc": "E4H_ENC_ABSMAX_DIV7",
+      "mode": "E4H_Q4_FP32",
+      "rows": 2,
+      "bad_scale": 0,
+      "lower_violations": 0,
+      "upper_violations": 0,
+      "winner_id": 0,
+      "winner_score": 1.0,
+      "fallback": 0,
+      "status": "PASS"
+    },
+    {
+      "V": 992,
+      "enc": "E4H_ENC_GGML_Q4_0",
+      "mode": "E4H_Q4_DP4A",
+      "rows": 31744,
+      "bad_scale": 0,
+      "lower_violations": 0,
+      "upper_violations": 0,
+      "status": "PASS"
+    },
+    {
+      "V": 992,
+      "enc": "E4H_ENC_GGML_Q4_0",
+      "mode": "E4H_Q4_FP32",
+      "rows": 31744,
+      "bad_scale": 0,
+      "lower_violations": 0,
+      "upper_violations": 0,
+      "status": "PASS"
+    },
+    {
+      "V": 992,
+      "enc": "E4H_ENC_ABSMAX_DIV7",
+      "mode": "E4H_Q4_DP4A",
+      "rows": 31744,
+      "bad_scale": 0,
+      "lower_violations": 0,
+      "upper_violations": 0,
+      "status": "PASS"
+    },
+    {
+      "V": 992,
+      "enc": "E4H_ENC_ABSMAX_DIV7",
+      "mode": "E4H_Q4_FP32",
+      "rows": 31744,
+      "bad_scale": 0,
+      "lower_violations": 0,
+      "upper_violations": 0,
+      "status": "PASS"
+    }
+  ],
+  "live_bounds_audit_summaries": {
+    "path1": {
+      "dp4a_min_u": 0.8462,
+      "fp32_min_u": 0.7937,
+      "ggml_min_u": 0.7393,
+      "violations": 0
+    },
+    "path2": {
+      "cs_min_u": 95.45,
+      "l1_min_u": 120.8,
+      "violations": 0
+    },
+    "path3": {
+      "p0_min_u": 158.2,
+      "p64_min_u": 36.91,
+      "violations": 0
+    }
+  },
+  "patched_source_sha256": {
+    "csrc/path1_bf16_q4.cu": "d345cf42b0734e8b183b9fa7c3e5eed7ed64244ea699f49b8d0ca10ddaf375c9",
+    "csrc/test_exact_4bit.cu": "b3228f71c18cd399b404e802ed972b47adeaebcab923d7704054a21c9cdf82d7"
+  },
+  "binary_sha256": {
+    "build/exact_4bit_test": "e9e8405a2070bcd8da729045b3b756dcbca26555d51d38d4dd9f34e34ab0cbd1",
+    "build/libexact_4bit_head.so": "adb82df0897b4e569f7e668e238fa4903c4359564b2742aa9edf5e553273faa1"
+  }
+}

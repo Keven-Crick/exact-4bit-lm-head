@@ -4,7 +4,7 @@
 #
 # End-to-end reproduction script:
 #   1. Fresh clean build of libexact_4bit_head.so, exact_4bit_test, exact_4bit_bench
-#   2. Full 70-test CUDA stress, concurrency, boundary & adversarial suite
+#   2. Full 70 original tests plus Q4 signed-tie CUDA stress, concurrency, boundary & adversarial suite
 #   3. Live CUDA actual-bounds audit + matched 3-way SpecPilot check on redistributable fixture
 #   4. Standalone Lean 4 proof checksum & optional live verification
 #   5. Python ABI, sanitization, and JSON integrity test suite
@@ -21,7 +21,7 @@ echo "[1/6] Clean build of libexact_4bit_head.so, exact_4bit_test, exact_4bit_be
 make clean
 make -j"${JOBS}" CUDA_ARCH="${CUDA_ARCH}"
 
-echo "[2/6] Running 70-test CUDA stress, concurrency & adversarial hardening suite..."
+echo "[2/6] Running 70 original tests plus Q4 signed-tie CUDA stress, concurrency & adversarial hardening suite..."
 ./build/exact_4bit_test
 
 echo "[3/6] Running live CUDA actual-bounds audit + matched 3-way SpecPilot check on redistributable fixture..."
@@ -30,6 +30,8 @@ FIX_H="tests/fixture/fixture_h_fp32.npy"
 TMP_OUT="$(mktemp -d)"
 trap 'rm -rf "${TMP_OUT}"' EXIT
 ./build/exact_4bit_bench --audit-bounds --path bf16 --weights "$FIX_W" --hidden "$FIX_H" --V 4096 --D 256 --model Fixture --out-json "${TMP_OUT}/audit_p1.json"
+./build/exact_4bit_bench --audit-bounds --path bf16 --encoder ggml --weights "$FIX_W" --hidden "$FIX_H" --V 4096 --D 256 --model Fixture --out-json "${TMP_OUT}/audit_p1_ggml.json"
+./build/exact_4bit_bench --audit-bounds --path bf16 --encoder ggml --q4-fp32 --weights "$FIX_W" --hidden "$FIX_H" --V 4096 --D 256 --model Fixture --out-json "${TMP_OUT}/audit_p1_ggml_fp32.json"
 ./build/exact_4bit_bench --audit-bounds --path q8   --weights "$FIX_W" --hidden "$FIX_H" --V 4096 --D 256 --model Fixture --out-json "${TMP_OUT}/audit_p2.json"
 ./build/exact_4bit_bench --audit-bounds --path i8   --weights "$FIX_W" --hidden "$FIX_H" --V 4096 --D 256 --peel-k 32 --holdout-half --model Fixture --out-json "${TMP_OUT}/audit_p3.json"
 ./build/exact_4bit_bench --specpilot-3way --weights "$FIX_W" --hidden "$FIX_H" --V 4096 --D 256 --M 1 --K 1 --max-cand 512 --pairs 6 --warmup 2 --model Fixture --out-json "${TMP_OUT}/specpilot_3way.json"

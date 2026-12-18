@@ -17,7 +17,7 @@ sys.path.insert(0, str(REPO_ROOT / "python"))
 from exact_4bit_head.bindings import Exact4BitHeadLib
 
 _INTERNAL_TICKET_RE = re.compile(r"\b(?:QL|NF|PRJ|POS)-\d{3,}\b")
-_HOME_PATH_RE = re.compile(r"/home/[a-zA-Z0-9._-]+/")
+_HOME_PATH_RE = re.compile(r"/" "home" r"/[a-zA-Z0-9._-]+/")
 
 
 class TestExact4BitRepo(unittest.TestCase):
