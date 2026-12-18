@@ -1,0 +1,80 @@
+\begin{thebibliography}{10}
+
+\bibitem{bonner2026exactlmhead}
+Brett Bonner.
+\newblock Number go up, bits stay put: {Bit-Exact} acceleration of
+  large-vocabulary language model heads.
+\newblock \url{https://github.com/bbopen/exact-lm-head}, December 2026.
+\newblock Open-source CUDA implementation and technical report (Apache-2.0,
+  December 2026).
+
+\bibitem{moura2021lean4}
+Leonardo de~Moura and Sebastian Ullrich.
+\newblock The {Lean 4} theorem prover and programming language.
+\newblock In {\em Automated Deduction -- CADE 28}, pages 625--635. Springer,
+  2021.
+\newblock
+  \href{https://doi.org/10.1007/978-3-030-79876-5_37}{doi:10.1007/978-3-030-79876-5\_37}.
+
+\bibitem{dettmers2022llmint8}
+Tim Dettmers, Mike Lewis, Younes Belkada, and Luke Zettlemoyer.
+\newblock {LLM.int8()}: 8-bit matrix multiplication for transformers at scale.
+\newblock In {\em Advances in Neural Information Processing Systems (NeurIPS)},
+  2022.
+\newblock \href{https://arxiv.org/abs/2208.07339}{arXiv:2208.07339}.
+
+\bibitem{feng2026onesided}
+Bowen Feng.
+\newblock One-sided residual certificates for exact quantized image retrieval.
+\newblock {\em Information}, 17(11):1054, October 2026.
+\newblock
+  \href{https://doi.org/10.3390/info17111054}{doi:10.3390/info17111054}.
+
+\bibitem{ggml2024llamacpp}
+Georgi Gerganov and {ggml contributors}.
+\newblock \texttt{llama.cpp} / \texttt{ggml} reference quantization encoders
+  (\texttt{ggml-quants.c}).
+\newblock \url{https://github.com/ggml-org/llama.cpp}, 2024.
+
+\bibitem{higham2002asna}
+Nicholas~J. Higham.
+\newblock {\em Accuracy and Stability of Numerical Algorithms}.
+\newblock Society for Industrial and Applied Mathematics (SIAM), Philadelphia,
+  PA, 2nd edition, 2002.
+\newblock
+  \href{https://doi.org/10.1137/1.9780898718027}{doi:10.1137/1.9780898718027}.
+
+\bibitem{li2017fexipro}
+Hui Li, Tsz~Nam Chan, Man~Lung Yiu, and Nikos Mamoulis.
+\newblock {FEXIPRO}: Fast and exact inner product retrieval in recommender
+  systems.
+\newblock In {\em Proceedings of the 2017 ACM International Conference on
+  Management of Data (SIGMOD)}, pages 835--850. ACM, 2017.
+\newblock
+  \href{https://doi.org/10.1145/3035918.3064009}{doi:10.1145/3035918.3064009}.
+
+\bibitem{specpilot2026}
+Kunjun Li, Wenhao Chai, Yihao Liang, Yuezhou Hu, Shuyao Xu, Yi~Pan, William~X.
+  Zheng, Kannan Ramchandran, Kurt Keutzer, and Jiantao Jiao.
+\newblock {SpecPilot}: Autonomous algorithm discovery and systems optimization
+  for speculative decoding.
+\newblock {\em arXiv preprint}, November 2026.
+\newblock \href{https://arxiv.org/abs/2611.02501}{arXiv:2611.02501}.
+
+\bibitem{sun2025block}
+Ziteng Sun, Uri Mendlovic, Yaniv Leviathan, Asaf Aharoni, Jae~Hun Ro, Ahmad
+  Beirami, and Ananda~Theertha Suresh.
+\newblock Block verification accelerates speculative decoding.
+\newblock In {\em International Conference on Learning Representations (ICLR)},
+  2025.
+\newblock \href{https://arxiv.org/abs/2403.10444}{arXiv:2403.10444}.
+
+\bibitem{zhao2025frspec}
+Weilin Zhao, Tengyu Pan, Xu~Han, Yudi Zhang, Ao~Sun, Yuxiang Huang, Kaihuo
+  Zhang, Weilun Zhao, Yuxuan Li, Jianyong Wang, Zhiyuan Liu, and Maosong Sun.
+\newblock {FR-Spec}: Accelerating large-vocabulary language models via
+  frequency-ranked speculative sampling.
+\newblock {\em arXiv preprint}, February 2025.
+\newblock \href{https://arxiv.org/abs/2502.14856}{arXiv:2502.14856}.
+
+\end{thebibliography}

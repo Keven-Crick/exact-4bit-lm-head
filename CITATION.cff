@@ -1,0 +1,24 @@
+cff-version: 1.2.0
+message: "If you use this preprint, code, or proof archive, please cite it as below."
+type: article
+title: "Four-Bit Screening for Large-Vocabulary LM Heads: Exact-Leader Selection, Enclosure Failures and Head Latency"
+version: "1.0.1"
+date-released: "2026-12-18"
+license: Apache-2.0
+repository-code: "https://github.com/Keven-Crick/exact-4bit-lm-head"
+authors:
+  - family-names: "Crick"
+    given-names: "Keven"
+    orcid: "https://orcid.org/0009-0005-1705-5205"
+    email: "kevencrick@icloud.com"
+abstract: "A low-precision proxy can reduce the cost of greedy and top-K token selection if its intervals strictly enclose reference scores. We evaluate the midpoint leader in reference arithmetic to tighten the pruning threshold and analyze exact-leader screening on NVIDIA Blackwell GPUs (sm_120 and sm_121). Release v1.0.1 resolves the v1.0.0 signed-scale opposite-sign tie defect in E4H_ENC_GGML_Q4_0, passes all 78/78 native Gate B tests on both GB10 (sm_121) and RTX 5070 Ti (sm_120), records 0/381,419,520 bound violations on 128 archived real Qwen4-35B-A3B pre-head states, achieves 3.23x (GB10) and 4.81x (RTX 5070 Ti) summed M=1, K=10 head latency ratios under fixed GGML_Q4_0, and ships 89 standalone Lean 4.37.0 theorems."
+keywords:
+  - "large language models"
+  - "exact inference"
+  - "4-bit quantization"
+  - "LM head"
+  - "top-k selection"
+  - "NVIDIA Blackwell"
+  - "CUDA"
+  - "Lean 4"
+  - "formal verification"

@@ -1,0 +1,529 @@
+\documentclass[11pt]{article}
+
+\usepackage[margin=0.92in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb,amsthm,mathtools}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage[colorlinks=true,linkcolor=blue!60!black,citecolor=blue!60!black,urlcolor=blue!60!black]{hyperref}
+\hypersetup{
+  pdftitle={Four-Bit Screening for Large-Vocabulary LM Heads: Exact-Leader Selection, Enclosure Failures and Head Latency},
+  pdfauthor={Keven Crick},
+  pdfsubject={Preprint --- December 2026 (v1.0.1)},
+  pdfkeywords={LM head, 4-bit screening, exact top-k, Cauchy-Schwarz, Blackwell, CUDA, Lean 4}
+}
+\emergencystretch=1.8em
+
+\newtheorem{theorem}{Theorem}
+\newtheorem{lemma}{Lemma}
+\newtheorem{proposition}{Proposition}
+\newtheorem{remark}{Remark}
+
+\newcommand{\norm}[1]{\left\lVert #1 \right\rVert}
+\newcommand{\abs}[1]{\left\lvert #1 \right\rvert}
+\newcommand{\inner}[2]{\left\langle #1, #2 \right\rangle}
+\newcommand{\nextup}{\operatorname{nextafter}_{+\infty}}
+\newcommand{\fl}{\operatorname{fl}}
+
+\title{\textbf{Four-Bit Screening for Large-Vocabulary LM Heads:\\
+Exact-Leader Selection, Enclosure Failures and Head Latency}}
+
+\author{Keven Crick\\
+\small Independent Researcher\\
+\small Code \& Lean~4 Proofs (Apache-2.0, v1.0.1): \url{https://github.com/Keven-Crick/exact-4bit-lm-head}}
+
+\date{Preprint --- December 2026 (v1.0.1)}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+A low-precision proxy can reduce the cost of greedy token selection if its intervals enclose the reference scores. We evaluate the midpoint leader in reference arithmetic and use its score to tighten the pruning threshold. With a fixed group-of-32 INT4 proxy on 128 captured Qwen4 states, this changed the median number of candidates from $182{,}814.5$ to $766$, with no missed winners. The $238.7\times$ ratio describes candidate counts, not speed.
+
+In v1.0.0, the optional signed-scale \texttt{E4H\_ENC\_GGML\_Q4\_0} encoder could discard the true winner on opposite-sign magnitude ties; excluding that encoder, 12 historical v1.0.0 audits reported zero bound violations in $631{,}316{,}224$ row--query checks. Release v1.0.1 fixes this defect via deterministic lowest-index maximal-magnitude lane selection before quantization and norm reductions, passing all $78/78$ Gate~B tests natively on both NVIDIA GB10 (\texttt{sm\_121}) and NVIDIA RTX~5070~Ti (\texttt{sm\_120}) and matching a full-plane CPU scale oracle across $30{,}296{,}656$ group-32 blocks per encoder ($209{,}881$ opposite-sign ties). On an independent real-weight \texttt{Qwen/Qwen4-35B-A3B@c93e56b8} BF16 re-capture ($128$ archived states), v1.0.1 achieves zero bound violations across $381{,}419{,}520$ row--query checks ($254{,}279{,}680$ on \texttt{sm\_121} $+$ $127{,}139{,}840$ on \texttt{sm\_120}), zero ordered ID or FP32 score-bit mismatches, and exact cross-GPU slack and overflow parity. At $M{=}K{=}1$ DP4A, summed real-weight dense/screened ratios are $2.83\times$/$2.81\times$ on GB10 and $2.70\times$/$3.11\times$ on RTX~5070~Ti (default \texttt{ABSMAX\_DIV7} / fixed \texttt{GGML\_Q4\_0}), contrasted with $3.0129\times$/$3.0381\times$ medians on a planted single-target fixture, $1$ survivor per query (best case; $0/24{,}640$ mismatches across $960$ paired trials). At $M{=}1, K{=}10$ DP4A on real Qwen4 states, fixed \texttt{GGML\_Q4\_0} cuts cap-$16{,}384$ overflows by $65\%$ ($40/128 \to 14/128$), raising summed ratios from $1.96\times$ to $3.23\times$ on GB10 and from $2.19\times$ to $4.81\times$ on RTX~5070~Ti. All v1.0.1 timings measure isolated LM heads and do not establish a whole-model end-to-end speedup.
+\end{abstract}
+
+\section{Introduction}
+\label{sec:intro}
+
+At small batch sizes, scoring the vocabulary can require reading hundreds of megabytes per step. The two heads studied here have $V=248{,}320$ and $200{,}058$ rows, respectively. We ask how many rows require reference evaluation when screening itself reads a compact proxy of every row.
+
+For greedy selection, let $s_i$ denote the score computed by a specified dense reference. If $L_i\le s_i\le U_i$ and $T\le\max_i s_i$, then every row with $U_i<T$ can be discarded. Loose intervals or a low threshold can leave too many survivors for screening to help.
+
+\paragraph{Tightening the greedy threshold.}
+Consider the baseline $T_0=\max_i L_i$. Under equal radii $R$, pruning against $T_0$ requires a midpoint gap exceeding $2R$. Evaluating a single exact row ($4\,\text{KiB}$ for Qwen4 BF16) at the midpoint leader $j = \arg\max_i m_i$ and pruning against the safe threshold $T = \max(T_0, s_j)$ changes the equal-radius elimination gap from $2R$ to $R + e_j \in [0, 2R]$, where $e_j = m_j - s_j$ is the seed's signed proxy error.
+
+To separate the effect of the threshold from the quality of the proxy, we hold the upper bounds fixed. The offline count $\#\{i:U_i\ge s^\star\}$, where $s^\star$ is the winning score, is the smallest count attainable by a common scalar threshold no higher than $s^\star$. Table~\ref{tab:ablation} compares this floor with one exact seed. A low count need not imply low latency: both the scan and any overflow fallback cost time.
+
+\paragraph{Contributions.}
+We separate three questions:
+\begin{enumerate}[leftmargin=1.5em,itemsep=2pt]
+    \item \textbf{Selection.} Which winners survive a change of threshold given valid intervals, and how close does the observed count come to the fixed-bound floor?
+    \item \textbf{Enclosure and v1.0.1 Correction.} Which numerical and packing assumptions connect the abstract proof to the implementation? We exhibit a v1.0.0 signed-scale counterexample, close it in v1.0.1 via deterministic first-index scale selection, and verify the fix with native Gate~B ($78/78$) on both GB10 (\texttt{sm\_121}) and RTX~5070~Ti (\texttt{sm\_120}), a $30.30\text{M}$-group/encoder CPU scale oracle, $960$ paired synthetic GB10 trials, and $381.4\text{M}$ real-weight Qwen4 bound checks across both GPUs.
+    \item \textbf{Performance and Honest Boundaries.} We compare matched head implementations across synthetic best-case and independent real-weight Qwen4 re-capture workloads, report both total-time (\(\sum D/\sum S\)) and median ratios alongside overflow tails, quantify the identical-code measurement noise floor, and separate isolated head measurements from whole-model timing.
+\end{enumerate}
+
+\paragraph{Code, Data, and Proof Availability.}
+The Apache-2.0 source tree (v1.0.1, applying the verified signed-tie correction to v1.0.0 base source \texttt{9d5a40cc}), standalone Lean~4 proof module (\texttt{proofs/ExactLeader.lean}), archived v1.0.0 model records, permanent archived $128$-state real Qwen4 capture fixture (\texttt{repro/capture\_fixture/}, without raw model weights), and sealed dual-GPU (\texttt{sm\_121} and \texttt{sm\_120}) v1.0.1 verification receipts are packaged together at \url{https://github.com/Keven-Crick/exact-4bit-lm-head}. Users upgrading from v1.0.0 must not reuse v1.0.0 signed-mode packed weights or cached radii.
+
+\section{Related Work}
+\label{sec:related}
+
+\paragraph{Exact Inner-Product Pruning \& Quantized Retrieval.}
+Branch-and-bound pruning for exact top-$K$ inner-product retrieval has deep roots in database and retrieval systems. \texttt{FEXIPRO}~\cite{li2017fexipro} (SIGMOD 2017) combines integer approximations, SVD/norm ordering, and Cauchy--Schwarz upper bounds to prune candidates while guaranteeing exact top-$K$ retrieval. In quantized image retrieval, Feng~\cite{feng2026onesided} introduced one-sided residual certificates (OARC+) leveraging nonnegative query structure and threshold-crossing analysis for exact refinement. Our transformer \texttt{lm\_head} setting operates on arbitrary signed dense hidden states ($x \in \mathbb{R}^D$) and tightens the threshold side via a single-pass midpoint leader evaluation paired with two-sided residual bounds.
+
+\paragraph{Certified Quantized LM-Head Screening.}
+We study greedy screening in the setting of \texttt{exact-lm-head}~\cite{bonner2026exactlmhead}. Our matched per-row INT8 control is our own implementation, not a measurement of that package or of \texttt{SpecPilot}~\cite{specpilot2026}. Outlier handling in INT8 inference~\cite{dettmers2022llmint8} motivates separating selected channels. Our experiments measure head selection, not block verification~\cite{sun2025block} or frequency-ranked speculative sampling~\cite{zhao2025frspec}.
+
+\section{Selection Theorem and Numerical Assumptions}
+\label{sec:theory}
+
+Let $W \in \mathbb{R}^{V \times D}$ denote the reference vocabulary weight matrix (rows $w_0, \dots, w_{V-1}$) and $x \in \mathbb{R}^D$ a single hidden state. Let $s_i = \operatorname{ref\_dot}(w_i, x)$ denote the exact reference FP32 logit computed in a fixed deterministic floating-point reduction order. Define the deterministic total order $\succ$ on $(s_i, i)$ by $(s_a, a) \succ (s_b, b)$ iff $s_a > s_b$, or $s_a = s_b$ (canonicalizing $-0.0 = +0.0$) and $a < b$; finite values and $\pm\infty$ precede \texttt{NaN} (with \texttt{NaN} ties broken by lowest index).
+
+\subsection{Safe Exact-Leader Threshold and Equal-Radius Margin}
+
+Suppose Stage~1 computes, for every row $i \in \{0, \dots, V-1\}$, a finite midpoint $m_i$ and radius $R_i \ge 0$ satisfying the pointwise enclosure
+\begin{equation}
+    L_i \coloneqq \fl(m_i - R_i) \;\le\; s_i \;\le\; \fl(m_i + R_i) \eqqcolon U_i \,.
+    \label{eq:enclosure}
+\end{equation}
+Let $T_0 \coloneqq \max_i L_i$, let $j \coloneqq \arg\max_i m_i$ (lowest-index tie-break), and evaluate $s_j = \operatorname{ref\_dot}(w_j, x)$ ($4\,\text{KiB}$ read for BF16, $D{=}2048$). Define the \textbf{safe exact-leader threshold} $T \coloneqq \max(T_0, s_j)$ and retain $C \coloneqq \{i : \neg(U_i < T)\}$ (conservatively retaining any \texttt{NaN} bound).
+
+\begin{theorem}[Safe Exact-Leader Soundness, Dominance, and Elimination Gap]
+\label{thm:exact-leader}
+Assume~\eqref{eq:enclosure} holds for all $i \in \{0,\dots,V-1\}$ with finite scores $s_i$, and let $s^\star = \max_i s_i$.
+\begin{enumerate}[leftmargin=1.5em,itemsep=1pt]
+    \item \textbf{Exactness \& tie preservation:} $T \le s^\star$. Every global maximizer $i^\star \in \arg\max_i s_i$ satisfies $i^\star \in C$, so reducing $C$ in exact reference arithmetic under $\succ$ matches exhaustive evaluation identically.
+    \item \textbf{Worst-case dominance over $T_0$:} $T \ge T_0 \implies C \subseteq C_0 \coloneqq \{i : U_i \ge T_0\}$ and $|C| \le |C_0|$ on every input.
+    \item \textbf{Equal-radius elimination condition:} If $R_i = R > 0$ for all $i$ (over exact reals) and $e_j \coloneqq m_j - s_j \in [-R, +R]$, then $T = s_j$ and row $i$ is eliminated ($m_i + R < T$) iff $m_j - m_i > R + e_j$ (vs.\ $m_j - m_i > 2R$ under $T_0$). Since $R + e_j \in [0, 2R]$, there is no universal factor-of-two reduction in the adversarial worst case ($e_j = +R$), but when $|e_j| \ll R$ the required gap approaches $R$.
+\end{enumerate}
+\end{theorem}
+
+\begin{proof}
+(1) By~\eqref{eq:enclosure}, $L_i \le s_i \le s^\star$ for all $i$, so $T_0 \le s^\star$; also $s_j \le s^\star$, giving $T = \max(T_0, s_j) \le s^\star$. Every tied maximizer $i^\star$ satisfies $U_{i^\star} \ge s_{i^\star} = s^\star \ge T$, so $i^\star \in C$.
+(2) $U_i \ge \max(T_0, s_j) \implies U_i \ge T_0$.
+(3) Under equal radii, $T_0 = m_j - R = L_j \le s_j$, hence $T = s_j$, and $m_i + R < m_j - e_j \iff m_j - m_i > R + e_j \in [0, 2R]$.
+\end{proof}
+
+\begin{remark}[Top-$K$ ($K > 1$) Distinctness Policy]
+Under the same enclosure assumption, for $1<K\le V$, selecting $K$ \textbf{distinct} leader IDs $j_1, \dots, j_K$ (our GPU takes distinct per-CTA maxima; if the number of CTA blocks is $< K$, the kernel falls back deterministically to dense reference) and setting $T_K = \min_{1 \le r \le K} s_{j_r}$ guarantees at least $K$ distinct rows satisfy $s_i \ge T_K$, so every global top-$K$ row and every tie at the $K$-th score is retained. Counting a duplicate ID twice could discard a true top-$K$ winner.
+\end{remark}
+
+\subsection{Lossless \texorpdfstring{$4{+}4$}{4+4} Nibble Splitting and Outlier-Channel Peeling}
+
+For 8-bit heads---block-scaled $\text{Q8\_0}\,(g{=}32)$ ($34\,\text{B}$/block) or per-row INT8 ($D{+}4\,\text{B}$/row)---every signed byte $q \in \{-128,\dots,127\}$ maps bijectively to $u = q + 128 = 16h + l$ with $h, l \in \{0,\dots,15\}$, giving the exact centered split $q = (16h - 120.5) + (l - 7.5)$ with $|l - 7.5| \le 7.5$. Storing Plane~A ($h$ nibbles $+$ scales) separately from Plane~B ($l$ nibbles) adds $0.00\%$ extra weight-plane bytes and reconstructs $q = 16h + l - 128$ bit-identically on surviving rows.
+
+For per-row INT8 without group scales, let $\mathcal{P} \subset \{0,\dots,D-1\}$ ($|\mathcal{P}| = k$, unique indices chosen on calibration states separate from evaluation) be the persistent outlier-channel set and $\mathcal{R} = \{0,\dots,D-1\} \setminus \mathcal{P}$. Adding the low-nibble correction $c_{i,\mathcal{P}} = \alpha_i \sum_{j \in \mathcal{P}} (l_{i,j} - 7.5) x_j$ gives the following identity in real arithmetic
+\begin{equation}
+    \inner{w_i}{x} - \Bigl(\inner{\hat{w}_i^{\mathrm{hi}}}{\hat{x}} + c_{i,\mathcal{P}}\Bigr)
+    = \inner{\hat{w}_i^{\mathrm{hi}}}{x - \hat{x}} + \alpha_i \sum_{j \in \mathcal{R}} (l_{i,j} - 7.5)\, x_j \,.
+    \label{eq:peel-id}
+\end{equation}
+Note that the high-plane activation quantization error $\inner{\hat{w}_i^{\mathrm{hi}}}{x - \hat{x}}$ acts on \emph{all} $D$ coordinates, and binary32 cancellation between large high-nibble contributions on $\mathcal{P}$ and $c_{i,\mathcal{P}}$ produces rounding errors proportional to the \emph{full} norm $\norm{x}_2$, not merely $\norm{x_{\mathcal{R}}}_2$.
+
+\subsection{Binary32 Error Analysis Under Packing Assumptions}
+\label{sec:fp-proof}
+
+The following analysis assumes finite stored scales, identical proxy values for packing, residual estimation and screening, and the reduction schedules below. In particular, the residual must bound the error of the proxy actually read. This premise failed for opposite-sign maximal-magnitude ties in the v1.0.0 optional signed-scale encoder and is restored in v1.0.1 (Section~\ref{sec:v101}). We consider the domain
+\begin{equation}
+    \mathcal{D} \;\coloneqq\; \Bigl\{(W, x) : D \le 8{,}192,\; 32 \mid D,\; \max_{i,j}\abs{w_{i,j}} \le 10^4,\; \max_j \abs{x_j} \le 10^{20}\Bigr\} \,,
+    \label{eq:domain}
+\end{equation}
+with round-to-nearest-even (RN), gradual underflow and fused multiply-add. We require finite intermediate results in their respective formats. The domain alone does not certify these implementation conditions. Inputs outside the contract require separate handling.
+
+\begin{table}[htbp]
+\centering
+\caption{Assumed reduction depths for $D\le8192$, with $u=2^{-24}$ and $\gamma_n=nu/(1-nu)$. Margins are arithmetic estimates, not evidence that a binary implements these schedules.}
+\label{tab:fp-depth}
+\small
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{lllrrc}
+\toprule
+Path & Kernel & Per-lane / sub-lane arithmetic structure ($D \le 8{,}192$) & Depth $n$ & $\gamma_n$ & Shipped slack (margin) \\
+\midrule
+Path 1 & \texttt{bf16\_row\_dot\_warp} (ref) & $\le 32$ vecs/lane $\times 8$ FMAs $+$ $5$ warp adds & $261$ & $1.556 \times 10^{-5}$ & \multirow{3}{*}{\begin{tabular}[c]{@{}c@{}}$5\times 10^{-5}\norm{w}_2$ \\ ($2.56\times$--$2.82\times$)\end{tabular}} \\
+Path 1 & \texttt{k\_q4\_screen\_fp32\_m1} & $32$ FMAs/blk $+$ $\le 32$ blks/sub-lane $+$ $3$ adds & $67$ & $3.994 \times 10^{-6}$ & \\
+Path 1 & \texttt{k\_q4\_screen\_dp4a} & Exact int32 DP4A ($|s{-}8x_s| \le 9.35\times 10^4 < 2^{24}$), $1$ mul $+$ $32$ FMAs $+$ $3$ adds & $36$ & $2.146 \times 10^{-6}$ & \\
+\midrule
+Path 2 & \texttt{q8\_row\_dot\_warp} (ref) & $16$ local FMAs $+$ $\le16$ scale FMAs $+$ $5$ adds & $37$ & $2.205 \times 10^{-6}$ & \multirow{3}{*}{\begin{tabular}[c]{@{}c@{}}CS: $5\times 10^{-5}\norm{w}_2$ ($11.3\times$)\\ L1: $7.51$ vs $7.50057$ ($17.6\times$)\end{tabular}} \\
+Path 2 & \texttt{k\_q8\_nibble\_screen\_dp4a} & Exact int32 ($|16s{-}120.5x_s| \le 1.47\times 10^6 < 2^{24}$), $2$ muls $+$ $32$ adds $+$ $3$ adds & $37$ & $2.205 \times 10^{-6}$ & \\
+Path 2 & \texttt{l1\_acc} (L1 radius path) & $5$ warp-xor adds ($\norm{x_b}_1$) $+$ $\le 32$ FMAs $+$ $3$ adds & $40$ & $2.384 \times 10^{-6}$ & \\
+\midrule
+Path 3 & \texttt{i8\_row\_dot\_warp} (ref) & $\le 16$ vecs/lane $\times 16$ FMAs $+$ $5$ adds $+$ $1$ row-scale mul & $262$ & $1.562 \times 10^{-5}$ & \multirow{2}{*}{\begin{tabular}[c]{@{}c@{}}$2\times 10^{-4}\sum\norm{\cdot}_2$ \\ ($12.8\times$)\end{tabular}} \\
+Path 3 & \texttt{k\_i8\_peel\_screen\_dp4a} & $32$ DP4A blks $+$ $\le 16$ peel FMAs ($k{\le}64$) $+$ $3$ adds $+$ $1$ mul & $54$ & $3.219 \times 10^{-6}$ & \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\begin{proposition}[Conditional endpoint enclosure]
+\label{prop:fp-sound}
+Suppose the finite binary32 score $s_i$, midpoint $m_i$ and computed radius $\delta_i$ satisfy $|s_i-m_i|\le\delta_i$ in real arithmetic and endpoint operations do not overflow. Then $L_i=\fl(m_i-\delta_i)\le s_i\le\fl(m_i+\delta_i)=U_i$.
+\end{proposition}
+\begin{proof}
+RN is monotone and fixes the representable value $s_i$. Apply it to $m_i-\delta_i\le s_i\le m_i+\delta_i$.
+\end{proof}
+\paragraph{Radius formulas.} Write $r_i^{\mathrm{raw}}=\norm{w_i-\hat w_i}_2$ for the residual norm of the stored proxy, $\hat x$ for the activation used in screening, and $\nextup$ for a step toward positive infinity. The harder premise is coverage by the computed radius. The designs analyzed here use:
+\begin{itemize}[leftmargin=1.5em,itemsep=1pt]
+    \item \textbf{Path 1 \& Path 2 (CS):} $\delta_i = \fl(\tilde{r}_i \tilde{H} + \tilde{w}_i \tilde{E}_x)$ with $\tilde{r}_i = \nextup\bigl((1{+}10^{-3})r_i^{\mathrm{raw}} + 5\cdot 10^{-5}\norm{w_i}_2 + 10^{-6}\bigr)$, $\tilde{w}_i = \nextup\bigl((1{+}10^{-3})\norm{\hat{w}_i}_2 + 10^{-6}\bigr)$, $\tilde{H} = \nextup\bigl((1{+}10^{-4})\norm{x}_2 + 10^{-6}\bigr)$, $\tilde{E}_x = \nextup\bigl((1{+}10^{-3})\norm{x{-}\hat{x}}_2 + 10^{-6}\bigr)$ ($\tilde{E}_x = 0$ for FP32-$x$).
+    \item \textbf{Path 2 (L1, no residual norm):} $\delta_i = \fl(7.51\,\hat{L}_{1,i} + \tilde{w}_i \tilde{E}_x + 10^{-5})$, where $\hat{L}_{1,i}$ equals $\fl\bigl(\sum_b |d_{i,b}|\fl(\norm{x_b}_1)\bigr)$.
+    \item \textbf{Path 3 (\textnormal{\texttt{Peel-}}$k$, $k \le 64$):} $\delta_i = \fl(\tilde{r}_{i,\mathcal{R}}\tilde{H}_{\mathcal{R}} + \tilde{w}_{i,\mathrm{hi}}\tilde{E}_x + \tilde{w}_{i,\mathrm{mag}}\tilde{H}_{\mathrm{full}})$, where $\tilde{w}_{i,\mathrm{mag}}$ equals $\nextup\bigl(2{\cdot}10^{-4}(\norm{w_i}_2 + \norm{\hat{w}_i^{\mathrm{hi}}}_2 + \norm{w_{i,\mathcal{P}}^{\mathrm{lo}}}_2) + 10^{-6}\bigr)$.
+\end{itemize}
+
+\paragraph{Error budget.} The following estimates explain the coefficients. They are not a proof that compiled code meets the radius premise.
+\emph{(i) Exact integer DP4A \& scale conversions:} Every finite stored FP16 scale $d_b$ converts to binary32 with zero error; every \texttt{\_\_dp4a} block sum is computed in exact 32-bit integer arithmetic with $|s| \le 32 \cdot 15 \cdot 127 = 60{,}960$, so $s - 8x_s$ ($|\cdot| \le 93{,}472 < 2^{24}$) and $16s - 120.5x_s$ (a half-integer with $|\cdot| \le 1.465 \times 10^6 < 2^{23}$) are \emph{exact} in binary32 with zero rounding error.
+\emph{(ii) Forward accumulation error from the stated depths (Table~\ref{tab:fp-depth}):} By Higham~\cite[Ch.~3]{higham2002asna} with subnormal underflow $\eta = 2^{-149}$ (no FTZ), a depth-$n$ dot product of vectors $a, b \in \mathbb{R}^D$ satisfies $|\fl(\inner{a}{b}) - \inner{a}{b}| \le \gamma_n \inner{|a|}{|b|} + D\eta \le \gamma_n \norm{a}_2\norm{b}_2 + 1.15 \times 10^{-41}$. For Path~1, the reference ($n{=}261$) plus proxy ($n{=}67$ FP32 or $n{=}36$ DP4A) rounding error is bounded by $\gamma_{261}\norm{w_i}_2\norm{x}_2 + \gamma_{67}\norm{\hat{w}_i}_2\norm{\hat{x}}_2 + 2.3\times 10^{-41}$. Applying the triangle inequality $\norm{\hat{w}_i}_2 \le \norm{w_i}_2 + r_i^{\mathrm{raw}}$ and $\norm{\hat{x}}_2 \le \norm{x}_2 + \norm{x{-}\hat{x}}_2$ gives $(\gamma_{261}{+}\gamma_{67})\norm{w_i}_2\norm{x}_2 \approx 1.955\times 10^{-5}\norm{w_i}_2\norm{x}_2$ (well inside $5\times 10^{-5}\norm{w_i}_2\tilde{H}$, $2.56\times$ margin), while the cross terms $\gamma_{67} r_i^{\mathrm{raw}}\norm{x}_2$ and $\gamma_{67}\norm{\hat{w}_i}_2\norm{x{-}\hat{x}}_2$ consume only $0.3994\%$ ($< 0.40\%$, $>250\times$ safety margin) of the $10^{-3}$ relative inflation in $\tilde{r}_i$ and $\tilde{E}_x$ (and $<0.20\%$ of the combined $(1{+}10^{-3})^2{-}1$ inflation on $\tilde{w}_i\tilde{E}_x$). For Path~2 L1, every block weight obeys $|w_{i,j}| \le 128|d_{i,b}|$ and $|\hat{w}_{i,j}| \le 120.5|d_{i,b}|$, while $\hat{L}_{1,i} \ge (1{-}\gamma_{40})\sum_b |d_{i,b}|\norm{x_b}_1 - 1.15\times 10^{-41}$; collecting the reference ($128\gamma_{37}$) and proxy ($120.5\gamma_{37}$) terms yields $(7.5 + 248.5\gamma_{37})/(1{-}\gamma_{40}) \approx 7.500566 < 7.51$ ($17.6\times$ margin on the $0.01$ slack, with the DP4A cross term $\gamma_{37}\norm{\hat{w}_i}_2\norm{x{-}\hat{x}}_2$ consuming $0.22\%$ of the $10^{-3}$ inflation in $\tilde{w}_i$ and $\tilde{E}_x$). For Path~3 \texttt{Peel-}$k$ ($k \le 64$), reference error ($\le \gamma_{262}\norm{w_i}_2\norm{x}_2$) and proxy$+$peel error ($\le \gamma_{54}(\norm{\hat{w}_i^{\mathrm{hi}}}_2\norm{\hat{x}}_2 + \norm{w_{i,\mathcal{P}}^{\mathrm{lo}}}_2\norm{x}_2)$) each scale their respective norms by at most $\max(\gamma_{262}, \gamma_{54}) \approx 1.562\times 10^{-5}$, which is $12.8\times$ below the pre-cancellation coefficient $2\times 10^{-4}$ multiplying $(\norm{w_i}_2 + \norm{\hat{w}_i^{\mathrm{hi}}}_2 + \norm{w_{i,\mathcal{P}}^{\mathrm{lo}}}_2)\tilde{H}_{\mathrm{full}}$ (with $\gamma_{54}\norm{\hat{w}_i^{\mathrm{hi}}}_2\norm{x{-}\hat{x}}_2$ absorbed by $\tilde{w}_{i,\mathrm{hi}}\tilde{E}_x$).
+\emph{(iii) FP64 norm reductions \& casts:} Pack-time and Stage-0 squared-norm sums accumulate in IEEE binary64 ($u_{64} = 2^{-53}$, $\gamma_{8192}^{(64)} \approx 9.09\times 10^{-13}$), which is $> 10^8\times$ smaller than the $10^{-4}$--$10^{-3}$ multipliers; \texttt{nextafter}$_{+\infty}$ absorbs the FP64$\to$FP32 cast.
+\emph{(iv) Radius formation:} For a chain of at most three normal binary32 operations the usual relative error factor is $\gamma_3\approx1.79\times10^{-7}$. The additive terms provide slack for tiny magnitudes. These estimates cannot compensate for using a different scale when calculating the residual. A full implementation proof would also need to trace the actual reductions, casts, subnormal cases and packing invariants through each dispatch.
+
+\paragraph{Reference Semantics Caveat (BF16-Output Contracts).}
+The selection contract uses FP32 logits. If an external runtime rounds logits to BF16 before argmax, ties can change even with ideal kernels: with $x = (1, 1, 0, \dots)$ and BF16 weight rows $(1, 0, \dots)$ vs.\ $(1, 2^{-10}, \dots)$ zero-padded to $D{=}32$, exact FP32 scores are $1.0$ vs.\ $1.0 + 2^{-10}$ (row $1$ wins), whereas BF16-rounded scores both equal $1.0$ (lowest-index tie-break selects row $0$). The regression suite includes this case in \texttt{csrc/test\_exact\_4bit.cu}.
+
+\section{What the Archived Lean Proof Checks}
+\label{sec:lean}
+
+The repository includes \texttt{proofs/ExactLeader.lean} and a Lean~4.36.0 replay log (\texttt{verify.log}), using integer arithmetic in Lean~4~\cite{moura2021lean4}. No new replay is claimed beyond the logged checksum match.
+
+\paragraph{Explicit Scope Boundary.}
+The greedy argument takes valid lower and upper bounds as hypotheses. The discrete results also cover the equal-radius margin and integer decomposition identities. They do not certify packing, compiled kernels, binary32 error budgets, general multi-seed selection or the floating-point peeling schedule.
+
+\section{CUDA Implementation, Historical Audits, and v1.0.1 Verification}
+\label{sec:cuda}
+
+All paths compile into a standalone CUDA C++17 shared library (\texttt{libexact\_4bit\_head.so}, \texttt{-O3 -std=c++17 -ftz=false --fmad=true}):
+\begin{enumerate}[leftmargin=1.5em,itemsep=2pt]
+    \item \textbf{Multi-block filter.} The filter reads the overflow flag without writing it, bounds candidate writes by capacity, and counts survivors across blocks. A separate kernel marks counts outside $[K,C_{\max}]$ for dense fallback.
+    \item \textbf{Encoder scope.} Path~1 defaults to group-32 \texttt{E4H\_ENC\_ABSMAX\_DIV7}. The optional signed-scale encoder \texttt{E4H\_ENC\_GGML\_Q4\_0} uses a \texttt{Q4\_0}-style layout~\cite{ggml2024llamacpp}; this is not a full byte-parity claim against external runtimes. We exclude v1.0.0 signed-scale results from the historical v1.0.0 comparisons below and report v1.0.1 signed-scale verification separately in Section~\ref{sec:v101}.
+    \item \textbf{v1.0.1 release provenance.} Release v1.0.1 applies the signed-tie patch (SHA-256 prefix \texttt{59bfcb6b}) cleanly to v1.0.0 base source \texttt{9d5a40cc}, updating \texttt{csrc/path1\_bf16\_q4.cu} (patched SHA-256 prefix \texttt{d345cf42}) and \texttt{csrc/test\_exact\_4bit.cu} (patched SHA-256 prefix \texttt{b3228f71}).
+\end{enumerate}
+
+\begin{table}[htbp]
+\centering
+\caption{Historical v1.0.0 GB10 checks against the corresponding dense CUDA reference before compaction. The 12 retained v1.0.0 audits reported no lower or upper violations and no fallbacks. Two v1.0.0 signed-scale audits ($229{,}569{,}536$ checks) are excluded. Queries repeat across modes; multiply by $V$ within each model only.}
+\label{tab:live-audit}
+\small
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{llrrrrr}
+\toprule
+Model ($V \times D$) & CUDA Path / Mode & Query runs & Row--query checks & Viol.\ (L/U) & $\min(s_i{-}L_i)$ (q, row) & $\min(U_i{-}s_i)$ (q, row) \\
+\midrule
+Qwen4 ($248\text{K}\times 2048$) & Path 1 \texttt{absmax/7} DP4A & $512$ & $127{,}139{,}840$ & $\mathbf{0 / 0}$ & $2.5389$ ($509, 248110$) & $2.5686$ ($509, 248298$) \\
+Qwen4 ($248\text{K}\times 2048$) & Path 1 \texttt{absmax/7} FP32 & $512$ & $127{,}139{,}840$ & $\mathbf{0 / 0}$ & $2.3565$ ($509, 248110$) & $2.3853$ ($509, 182$) \\
+Qwen4 ($248\text{K}\times 2048$) & Path 2 $\text{Q8\_0}$ $4{+}4$ CS / L1 & $2{\times}128$ & $63{,}569{,}920$ & $\mathbf{0 / 0}$ & $2.4515$ / $2.8879$ & $2.4696$ / $2.9005$ \\
+Qwen4 ($248\text{K}\times 2048$) & Path 3 INT8 \texttt{Peel-0} / \texttt{Peel-64} & $2{\times}64$ & $31{,}784{,}960$ & $\mathbf{0 / 0}$ & $3.2523$ / $2.9971$ & $3.1851$ / $2.8818$ \\
+\midrule
+Inkling ($200\text{K}\times 2304$) & Path 1 \texttt{absmax/7} DP4A & $512$ & $102{,}429{,}696$ & $\mathbf{0 / 0}$ & $9.8108$ ($336, 113464$) & $9.8572$ ($336, 184657$) \\
+Inkling ($200\text{K}\times 2304$) & Path 1 \texttt{absmax/7} FP32 & $512$ & $102{,}429{,}696$ & $\mathbf{0 / 0}$ & $9.0124$ ($336, 113464$) & $9.0471$ ($336, 184657$) \\
+Inkling ($200\text{K}\times 2304$) & Path 2 $\text{Q8\_0}$ $4{+}4$ CS / L1 & $2{\times}128$ & $51{,}214{,}848$ & $\mathbf{0 / 0}$ & $9.0200$ / $9.9891$ & $9.1415$ / $10.1115$ \\
+Inkling ($200\text{K}\times 2304$) & Path 3 INT8 \texttt{Peel-0} / \texttt{Peel-64} & $2{\times}64$ & $25{,}607{,}424$ & $\mathbf{0 / 0}$ & $11.573$ / $9.5626$ & $11.332$ / $9.5121$ \\
+\midrule
+\textbf{Total (12 audit JSONs)} & Excluding v1.0.0 signed scale & $\mathbf{2{,}816}$ & $\mathbf{631{,}316{,}224}$ & $\mathbf{0 / 0}$ & $2.35653192$ & $2.38532615$ \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+Table~\ref{tab:live-audit} counts $1{,}408$ query runs per model: $349{,}634{,}560$ checks on Qwen4 and $281{,}681{,}664$ on Inkling. These are historical v1.0.0 checks, not independent draws; Section~\ref{sec:v101-real} reports fresh v1.0.1 dual-GPU real-weight Qwen4 audits ($381{,}419{,}520$ additional row--query checks).
+
+\subsection{v1.0.0 Signed-Scale Defect and v1.0.1 Correction}
+\label{sec:v101}
+
+\paragraph{v1.0.0 failure witness.}
+In v1.0.0, the optional signed-scale \texttt{E4H\_ENC\_GGML\_Q4\_0} encoder reduced both magnitude and sign across a 32-lane warp with \texttt{\_\_shfl\_xor\_sync} and strict \texttt{>} comparisons. When opposite signs tied in magnitude, different lanes could hold opposite signs for the same maximum magnitude, causing residual estimation, nibble quantization, and the lane-0 stored FP16 scale to disagree. For rows beginning with $(1,-1)$ and $(0,-0.5)$ and input $(0,-1)$ (zero-padded to $D{=}32$), both FP32 and DP4A screening on GB10 discarded row~0 (score $1$) and returned row~1 (score $0.5$) without fallback; the default \texttt{E4H\_ENC\_ABSMAX\_DIV7} control passed. Over the ordered $992{\times}32=31{,}744$ signed-tie matrix, v1.0.0 also exhibited $496$ lower and $496$ upper bound violations per signed mode and $416/992$ scales disagreeing with scalar first-index selection. This failure violates the enclosure premise~\eqref{eq:enclosure} of Theorem~\ref{thm:exact-leader}.
+
+\paragraph{v1.0.1 fix and upgrade rule.}
+In v1.0.1, \texttt{k\_pack\_bf16\_q4<true>} reduces only the unsigned magnitude \texttt{amax} across the warp, then deterministically selects the lowest-index tied lane via \texttt{\_\_ballot\_sync}, \texttt{\_\_ffs}, and \texttt{\_\_shfl\_sync} \emph{before} computing the FP16 scale, quantizing nibbles, and accumulating both norms. \textbf{Upgrade advisory:} users must not reuse v1.0.0 signed-mode packed weights or cached radii; repack from the original BF16 weights using v1.0.1 (or use default \texttt{ABSMAX\_DIV7}, whose packed planes are byte-identical across versions).
+
+\subsection{v1.0.1 Gate B, Full-Plane Scale Oracle, and Paired GB10 Shape-Fixture Timing}
+\label{sec:v101-timing}
+
+We verified v1.0.1 natively on NVIDIA GB10 (\texttt{sm\_121}, CUDA 13.0.88) from clean extractions of the pinned v1.0.0 archive and v1.0.1 patch, compiling separate candidate (\texttt{v1.0.1}) and control (\texttt{v1.0.0}) shared libraries with identical flags:
+
+\begin{enumerate}[leftmargin=1.5em,itemsep=2pt]
+    \item \textbf{Gate B (\texttt{exact\_4bit\_test}):} \textbf{78/78 PASS}, $0$ failures, $0$ skips ($70$ original stress, concurrency, and adversarial tests plus $8$ signed-tie tests). All four $V{=}2$ variants returned row~0 with score $1$ and zero fallbacks; all four $V{=}992$ matrix checks ($31{,}744$ interval checks each) recorded zero bad scales and zero lower/upper violations; all three live bounds audit summaries recorded zero violations.
+    \item \textbf{Full-plane CPU scale oracle:} On scaled synthetic BF16 weights matching both release shapes (seed \texttt{20261213}), a CPU first-index maximal-magnitude oracle matched the device FP16 scale-plane SHA-256 bit-for-bit across \textbf{30,296,656 group-32 blocks per encoder}: $15{,}892{,}480$ Qwen-shape blocks ($110{,}086$ opposite-sign maximal ties) plus $14{,}404{,}176$ Inkling-shape blocks ($99{,}795$ opposite-sign maximal ties), totaling \textbf{209,881 opposite-sign absolute-maximum ties}. This certifies full-plane scale selection; it is not a per-weight real-checkpoint bound audit.
+    \item \textbf{Paired \texttt{AB/BA} native C ABI timing ($48$ cells $\times$ $20$ pairs $= 960$ pairs):} Using separate library handles and work buffers on the default stream (custom BF16 dense reference, no cuBLAS/PyTorch timing, cap $16{,}384$, exact leader enabled, $5$ warm pairs followed by $20$ untrimmed alternating $10\,\text{AB}/10\,\text{BA}$ pairs), we timed both shapes ($248{,}320{\times}2{,}048$ and $200{,}058{\times}2{,}304$) across DP4A $M{\in}\{1,4,8\}$, FP32 $M{=}1$ (both CLI and library reject FP32 $M{>}1$), and $K{\in}\{1,10\}$. Every screened output was checked against the same-input custom dense reference, recording \textbf{0/24,640 ordered ID or FP32 score-bit mismatches} ($12{,}320$ direct dense comparisons plus $12{,}320$ from two screens on the version-control pairs; $160$ distinct synthetic activations per shape).
+\end{enumerate}
+
+\begin{table}[htbp]
+\centering
+\caption{v1.0.1 GB10 (\texttt{sm\_121}) paired \texttt{AB/BA} synthetic-fixture summary (48 cells $\times$ 20 pairs $= 960$ pairs, cap $16{,}384$, seed \texttt{20261213}, $0/24{,}640$ ordered ID + FP32 score-bit mismatches). Top: equally weighted cell-median dense/screened ratios ($A/B$) across $8$ cells per row. Bottom: selected $M{=}1, K{=}1$ DP4A cell medians and default-encoder (\texttt{ABSMAX\_DIV7}) v1.0.0 vs.\ v1.0.1 version comparison ($320$ pairs, $80/82$ identical CUDA \texttt{.text} sections). Synthetic fixtures only; not real-weight results.}
+\label{tab:v101-summary}
+\small
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{llrrrrr}
+\toprule
+Comparison ($B$ vs.\ $A$) & $K$ & Cells $\times$ pairs & Median cell $A/B$ (or $\Delta\%$) & Range of cell medians & $B$ wins & $B$ fallback rows \\
+\midrule
+v1.0.1 \texttt{ABSMAX\_DIV7} vs.\ Dense & $1$ & $8 \times 20$ & $\mathbf{3.0129\times}$ & $2.8441\times$--$5.9385\times$ & $160/160$ & $0/560$ \\
+v1.0.1 Fixed \texttt{GGML\_Q4\_0} vs.\ Dense & $1$ & $8 \times 20$ & $\mathbf{3.0381\times}$ & $2.8957\times$--$5.8263\times$ & $160/160$ & $0/560$ \\
+v1.0.1 \texttt{ABSMAX\_DIV7} vs.\ Dense & $10$ & $8 \times 20$ & $0.9424\times$ & $0.8306\times$--$1.1284\times$ & $75/160$ & $560/560$ \\
+v1.0.1 Fixed \texttt{GGML\_Q4\_0} vs.\ Dense & $10$ & $8 \times 20$ & $0.9403\times$ & $0.8347\times$--$1.1333\times$ & $78/160$ & $560/560$ \\
+\midrule
+\multicolumn{7}{l}{\emph{Selected fixed \texttt{GGML\_Q4\_0} DP4A $M{=}1, K{=}1$ cells (median ms $[Q_1,Q_3]$, exact $1$ survivor, $0/20$ fallbacks):}} \\
+\quad Qwen-shape ($248{,}320{\times}2{,}048$) & $1$ & $1 \times 20$ & $4.3851 \to 1.4434\,\text{ms}$ ($3.0491\times$) & $[4.3611,4.4396]\to[1.4223,1.4576]$ & $20/20$ & $0/20$ \\
+\quad Inkling-shape ($200{,}058{\times}2{,}304$) & $1$ & $1 \times 20$ & $3.7484 \to 1.2332\,\text{ms}$ ($3.0474\times$) & $[3.7424,3.8213]\to[1.2276,1.2355]$ & $20/20$ & $0/20$ \\
+\midrule
+\multicolumn{7}{l}{\emph{Default \texttt{ABSMAX\_DIV7} version check ($A=$ v1.0.0, $B=$ v1.0.1; $\Delta = 100(B/A-1)$, negative $=$ $B$ faster):}} \\
+All 16 cells (both shapes, $K{\in}\{1,10\}$) & $1,10$ & $16 \times 20$ & $\mathbf{-0.295\%}$ ($1.0030\times$) & $-8.548\%$ to $+4.143\%$ & $166/320$ & $560/1120$ \\
+\quad Qwen-shape $K{=}1$ (4 cells) & $1$ & $4 \times 20$ & $-3.57\%$ to $-8.55\%$ & DP4A $M{=}1$: $-3.569\%$; $M{=}8$: $-8.548\%$ & $73/80$ & $0/280$ \\
+\quad Inkling-shape $K{=}1$ (4 cells) & $1$ & $4 \times 20$ & $+3.18\%$ to $+4.14\%$ & DP4A $M{=}1$: $+3.801\%$; FP32: $+4.143\%$ & $6/80$ & $0/280$ \\
+\quad Both shapes $K{=}10$ (8 fallback cells) & $10$ & $8 \times 20$ & $-0.295\%$ & $-1.119\%$ to $+0.559\%$ & $87/160$ & $560/560$ \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{figures/fig1_v101_gb10_paired_timing.pdf}
+\caption{v1.0.1 paired \texttt{AB/BA} GB10 (\texttt{sm\_121}) synthetic-fixture timing at $K{=}1$ across both release shapes ($248{,}320{\times}2{,}048$ and $200{,}058{\times}2{,}304$) and all supported modes (DP4A $M{\in}\{1,4,8\}$, FP32 $M{=}1$; 20 alternating pairs per cell, error bars show $[Q_1,Q_3]$). Both default \texttt{ABSMAX\_DIV7} (median cell $A/B = 3.0129\times$) and fixed signed \texttt{GGML\_Q4\_0} (median $3.0381\times$) won all $160/160$ paired comparisons per encoder with $1$ survivor and $0/560$ fallbacks. Synthetic single-target-aligned fixtures only; do not port directly to real model activations.}
+\label{fig:v101-k1}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{figures/fig2_v101_version_parity_and_k10_fallback.pdf}
+\caption{Honest boundary disclosures for v1.0.1 on GB10 (\texttt{sm\_121}). \textbf{(a)} Default-encoder (\texttt{ABSMAX\_DIV7}) version comparison ($A=$ v1.0.0, $B=$ v1.0.1; $16$ cells $\times$ $20$ pairs $= 320$ pairs) despite byte-identical packed planes and $80/82$ byte-identical CUDA ELF \texttt{.text} sections: overall median $\Delta = -0.295\%$, with opposite-sign $K{=}1$ shifts on Qwen-shape ($-3.57\%$ to $-8.55\%$) versus Inkling-shape ($+3.18\%$ to $+4.14\%$), precluding any universal zero-latency-regression claim. \textbf{(b)} Synthetic $K{=}10$ hard-negative cap-overflow disclosure: all $560/560$ query rows per encoder overflowed cap $16{,}384$ (raw pre-fallback survivors $101{,}936$--$211{,}891$, bar labels show cell medians), executing the exact fallback ($0.9424\times$ / $0.9403\times$ median $A/B$).}
+\label{fig:v101-parity-k10}
+\end{figure}
+
+\paragraph{Honest interpretation of $K{=}1$, $K{=}10$, and version-check behavior.}
+Table~\ref{tab:v101-summary}, Figure~\ref{fig:v101-k1}, and Figure~\ref{fig:v101-parity-k10} establish three strict boundaries:
+\begin{itemize}[leftmargin=1.5em,itemsep=1pt]
+    \item \textbf{$K{=}1$ synthetic favorability:} Each synthetic activation points strongly at a planted target row plus noise and outlier channels, so $K{=}1$ retained exactly $1$ survivor across all $560$ query rows per encoder ($3.0129\times$ ABSMAX / $3.0381\times$ fixed GGML). These ratios verify fixed signed-mode forward execution on release dimensions; they are not real-checkpoint speedups.
+    \item \textbf{$K{=}10$ hard-negative cap overflow (not pruning):} Because only one target row was planted, ranks $2$--$10$ sat in the noise bulk, yielding raw pre-fallback survivor counts of $101{,}936$--$211{,}891$ across the two encoders. All $560/560$ rows per encoder exceeded cap $16{,}384$ and executed the exact dense fallback (medians $0.9424\times$ ABSMAX, $0.9403\times$ fixed GGML). Where $M{\in}\{4,8\}$ fallback timings exceeded $1.0\times$ ($1.029\times$--$1.133\times$), the standalone dense reference and fallback path dispatch different dense kernels; this does \emph{not} represent successful $K{=}10$ pruning.
+    \item \textbf{Default-encoder parity and measurement noise floor:} Between v1.0.0 and v1.0.1, all measured \texttt{ABSMAX\_DIV7} nibble, scale, radius, and weight-norm planes hashed identically, and static ELF extraction confirmed \textbf{80/82 CUDA device \texttt{.text} sections byte-identical} (including every forward kernel; only the two offline \texttt{k\_pack\_bf16\_q4<false/true>} packer specializations changed). Nevertheless, $K{=}1$ timing shifted in opposite directions by shape in both \texttt{AB} and \texttt{BA} strata (Qwen-shape $-3.57\%$ to $-8.55\%$; Inkling-shape $+3.18\%$ to $+4.14\%$; overall median $-0.295\%$). Because separate packed allocations, binary load order, device-code layout, and clock history were not crossed, we do not causally attribute these shifts to the patch and explicitly refrain from claiming zero latency regression in every cell. Consequently, these $\pm 4$--$8\%$ identical-code shape swings establish our measurement noise floor: any speedup claim under ${\sim}8\%$ sits within measurement noise on this setup.
+\end{itemize}
+
+\subsection{Independent Dual-GPU Real-Weight Qwen4 Re-Capture (\texttt{sm\_121} \& \texttt{sm\_120})}
+\label{sec:v101-real}
+
+To evaluate v1.0.1 beyond synthetic fixtures, we performed an \textbf{independent re-capture} of official \texttt{Qwen/Qwen4-35B-A3B@c93e56b8} BF16 weights ($V{=}248{,}320, D{=}2{,}048$; \texttt{lm\_head.weight} SHA-256 \texttt{a29b3d57}, not redistributed) and $128$ fresh pre-head hidden states ($16$ public code/math/prose/JSON prompts $\times$ $8$ greedy exact-head feedback steps, seed \texttt{1187}, eager MoE, SDPA, disk-backed PLE). Because the historical December~13 hidden-state arrays were not retained, this experiment is explicitly an independent re-capture rather than a replication of those arrays; the exact $128$-state capture (\texttt{states.bf16} SHA-256 \texttt{432609c3}, \texttt{states.f32} SHA-256 \texttt{89863205}), prompts, token IDs, and extraction scripts are permanently archived in \texttt{repro/capture\_fixture/} (with raw model weights excluded). We tested this identical shared fixture natively on both NVIDIA GB10 (\texttt{sm\_121}) and NVIDIA RTX~5070~Ti (\texttt{sm\_120}, $70$ SMs, CUDA 13.0) with cap $16{,}384$, exact leader enabled, and zero timing trims:
+
+\begin{enumerate}[leftmargin=1.5em,itemsep=2pt]
+    \item \textbf{Dual-GPU native Gate~B (\texttt{exact\_4bit\_test}):} Both \texttt{sm\_121} and \texttt{sm\_120} passed \textbf{78/78} tests with \textbf{0 failures} and \textbf{8/8} signed-tie passes (including all four $V{=}2$ witness cases and all four $V{=}992{\times}32$ ordered tie matrices).
+    \item \textbf{Real-weight enclosure audits ($381{,}419{,}520$ checks, $0$ violations):} On GB10 (\texttt{sm\_121}), $8$ encoder/mode/batch combinations (release $M{=}1$ DP4A/FP32 plus unchanged $M{\in}\{4,8\}$ DP4A \texttt{WRITE\_LB=true} kernels) executed $8{\times}31{,}784{,}960 = \mathbf{254{,}279{,}680}$ row--query checks with \textbf{0 lower} and \textbf{0 upper} violations. On RTX~5070~Ti (\texttt{sm\_120}), all $4$ release $M{=}1$ combinations executed $4{\times}31{,}784{,}960 = \mathbf{127{,}139{,}840}$ checks with \textbf{0 violations}. Minimum lower/upper slacks matched across both architectures: $(2.6422, 2.6674)$ for \texttt{ABSMAX\_DIV7} DP4A, $(2.4528, 2.4944)$ for \texttt{ABSMAX\_DIV7} FP32, $(2.3704, 2.3412)$ for fixed \texttt{GGML\_Q4\_0} DP4A, and $(2.1965, 2.1599)$ for fixed \texttt{GGML\_Q4\_0} FP32.
+    \item \textbf{Exactness and cross-GPU overflow parity:} Across all $32$ GB10 census$+$panel cells ($17{,}424$ top-$K$ positions) and all $16$ RTX~5070~Ti cells, screened outputs recorded \textbf{0 ordered ID} and \textbf{0 FP32 score-bit mismatches} against the custom BF16 dense reference. All-128 census cap-overflow counts were bit-identical across \texttt{sm\_121} and \texttt{sm\_120}: $(2, 40, 1, 19)$ for \texttt{ABSMAX\_DIV7} and $(1, 14, 0, 7)$ for fixed \texttt{GGML\_Q4\_0} across $(K{=}1\text{ DP4A}, K{=}10\text{ DP4A}, K{=}1\text{ FP32}, K{=}10\text{ FP32})$.
+\end{enumerate}
+
+\begin{table}[htbp]
+\centering
+\caption{Independent dual-GPU real-weight Qwen4 (\texttt{Qwen/Qwen4-35B-A3B@c93e56b8}) v1.0.1 timing ($V{=}248{,}320, D{=}2{,}048$, $128$ archived states, cap $16{,}384$, $0$ ID/score-bit mismatches, and $0/381{,}419{,}520$ bound violations across both GPUs). Both total-time ($\sum D/\sum S$, retaining all fallback tails) and median ratios ($\mathrm{med}(D)/\mathrm{med}(S)$) are reported. GB10 shows the complete 128-state census (separate 20-pair \texttt{AB/BA} panel in \texttt{repro/receipts/}); RTX~5070~Ti shows the 20-pair \texttt{AB/BA} panel alongside exact 128-state census fallback counts (identical on both GPUs). Isolated head only; not an end-to-end speedup.}
+\label{tab:v101-real}
+\small
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{llllrrrrrrr}
+\toprule
+ & & & & & \multicolumn{3}{c}{GB10 (\texttt{sm\_121}) All-128 Census} & \multicolumn{3}{c}{RTX~5070~Ti (\texttt{sm\_120}) 20-Pair \texttt{AB/BA}} \\
+\cmidrule(lr){6-8}\cmidrule(lr){9-11}
+$K$ & $M$ & Mode & Encoder & Census FB & $\sum D/\sum S$ & $\mathrm{med}(D)/\mathrm{med}(S)$ & FB calls & $\sum D/\sum S$ & $\mathrm{med}(D)/\mathrm{med}(S)$ & 20-pair FB \\
+\midrule
+$1$  & $1$ & DP4A & \texttt{ABSMAX\_DIV7} & $2/128$  & $2.8278\times$ & $2.9741\times$  & $2/128$  & $2.6954\times$ & $3.1415\times$  & $1/20$ \\
+$1$  & $1$ & DP4A & Fixed \texttt{GGML}  & $1/128$  & $2.8050\times$ & $2.8753\times$  & $1/128$  & $3.1133\times$ & $3.1504\times$  & $0/20$ \\
+$1$  & $1$ & FP32 & \texttt{ABSMAX\_DIV7} & $1/128$  & $2.8355\times$ & $2.9169\times$  & $1/128$  & $1.7471\times$ & $1.7613\times$  & $0/20$ \\
+$1$  & $1$ & FP32 & Fixed \texttt{GGML}  & $0/128$  & $2.8028\times$ & $2.8205\times$  & $0/128$  & $1.7544\times$ & $1.7617\times$  & $0/20$ \\
+$1$  & $4$ & DP4A & \texttt{ABSMAX\_DIV7} & $2/128$  & $2.4381\times$ & $2.9077\times$  & $2/32$   & $2.2184\times$ & $2.8911\times$  & $2/80$ \\
+$1$  & $4$ & DP4A & Fixed \texttt{GGML}  & $1/128$  & $2.5932\times$ & $2.8600\times$  & $1/32$   & $2.4968\times$ & $2.9039\times$  & $1/80$ \\
+$1$  & $8$ & DP4A & \texttt{ABSMAX\_DIV7} & $2/128$  & $4.0194\times$ & $5.3463\times$  & $2/16$   & $2.9954\times$ & $3.5974\times$  & $2/160$ \\
+$1$  & $8$ & DP4A & Fixed \texttt{GGML}  & $1/128$  & $4.6351\times$ & $5.3210\times$  & $1/16$   & $3.2750\times$ & $3.6167\times$  & $1/160$ \\
+\midrule
+$10$ & $1$ & DP4A & \texttt{ABSMAX\_DIV7} & $40/128$ & $1.9589\times$ & $4.4749\times$  & $40/128$ & $2.1943\times$ & $8.3363\times$  & $7/20$ \\
+$10$ & $1$ & DP4A & Fixed \texttt{GGML}  & $14/128$ & $\mathbf{3.2286\times}$ & $4.8810\times$  & $14/128$ & $\mathbf{4.8080\times}$ & $9.5092\times$  & $2/20$ \\
+$10$ & $1$ & FP32 & \texttt{ABSMAX\_DIV7} & $19/128$ & $2.8614\times$ & $4.8421\times$  & $19/128$ & $3.0552\times$ & $5.6684\times$  & $3/20$ \\
+$10$ & $1$ & FP32 & Fixed \texttt{GGML}  & $7/128$  & $\mathbf{3.9135\times}$ & $4.9726\times$  & $7/128$  & $\mathbf{3.7176\times}$ & $5.9069\times$  & $2/20$ \\
+$10$ & $4$ & DP4A & \texttt{ABSMAX\_DIV7} & $40/128$ & $2.3755\times$ & $2.0711\times$  & $21/32$  & $2.1634\times$ & $1.5693\times$  & $23/80$ \\
+$10$ & $4$ & DP4A & Fixed \texttt{GGML}  & $14/128$ & $\mathbf{4.5581\times}$ & $10.6873\times$ & $9/32$   & $\mathbf{4.6054\times}$ & $12.2144\times$ & $6/80$ \\
+$10$ & $8$ & DP4A & \texttt{ABSMAX\_DIV7} & $40/128$ & $2.6594\times$ & $2.3893\times$  & $12/16$  & $2.6873\times$ & $2.1934\times$  & $46/160$ \\
+$10$ & $8$ & DP4A & Fixed \texttt{GGML}  & $14/128$ & $\mathbf{5.3631\times}$ & $14.5012\times$ & $7/16$   & $\mathbf{4.5672\times}$ & $12.6956\times$ & $15/160$ \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{figures/fig3_v101_dual_gpu_real_weight_qwen4.pdf}
+\caption{Independent dual-GPU real-weight \texttt{Qwen/Qwen4-35B-A3B@c93e56b8} v1.0.1 evaluation ($128$ archived BF16 states, cap $16{,}384$, $0$ mismatches, $0/381.4\text{M}$ bound violations). \textbf{(a)} GB10 (\texttt{sm\_121}) all-128 census total-time ratios ($\sum D/\sum S$, bars) versus median ratios ($\mathrm{med}(D)/\mathrm{med}(S)$, diamonds), illustrating how medians hide expensive fallback tails (e.g., $M{=}8, K{=}10$ fixed \texttt{GGML}: $5.36\times$ summed vs.\ $14.50\times$ median). \textbf{(b)} RTX~5070~Ti (\texttt{sm\_120}) 20-pair \texttt{AB/BA} ratios on the identical shared fixture. \textbf{(c)} Bit-identical cross-GPU census overflow fallbacks: fixed \texttt{GGML\_Q4\_0} cuts $K{=}10$ DP4A overflows by $65.0\%$ ($40 \to 14/128$) and FP32 overflows by $63.2\%$ ($19 \to 7/128$).}
+\label{fig:v101-dual-gpu}
+\end{figure}
+
+\paragraph{Why both summed and median ratios matter.}
+Table~\ref{tab:v101-real} and Figure~\ref{fig:v101-dual-gpu} expose two key findings on real weights. First, \textbf{a ratio of medians suppresses expensive fallback tails} and must not be quoted as throughput: at $M{=}8, K{=}10$ DP4A with fixed \texttt{GGML\_Q4\_0}, $7/16$ census batches triggered fallback on GB10, yielding a median ratio of $14.5012\times$ ($12.6956\times$ on RTX~5070~Ti) even though the true total-time ratio $\sum D/\sum S$ is $5.3631\times$ ($4.5672\times$ on RTX~5070~Ti). Second, fixing \texttt{GGML\_Q4\_0} delivers substantial practical value at $K{=}10$: its tighter signed residual norms cut DP4A cap-$16{,}384$ overflows by \textbf{65.0\%} ($40/128 \to 14/128$; median pre-cap survivors $10{,}706 \to 4{,}670$) and FP32 overflows by \textbf{63.2\%} ($19/128 \to 7/128$), raising $M{=}1, K{=}10$ DP4A total-time speedup from $1.9589\times$ to $3.2286\times$ on GB10 ($511.06$ vs.\ $312.59$\,ms over $128$ calls) and from $2.1943\times$ to $4.8080\times$ on RTX~5070~Ti. Scope remains strictly bounded: these are isolated-head measurements (not whole-model end-to-end speedups), and local BF16 weights for Inkling-2-Mini ($200{,}058{\times}2{,}304$) were unavailable for re-capture (the available local Inkling file was a quantized GGUF with $201{,}024$ rows and was not substituted).
+
+\section{Historical Model Evaluation (v1.0.0)}
+\label{sec:eval}
+
+All real-model results below predate the v1.0.1 signed-tie patch and exclude v1.0.0 signed-scale arms. The heads are Qwen4-35B-A3B-Heretic ($248{,}320\times2{,}048$) and Inkling-2-Mini ($200{,}058\times2{,}304$). Here $M$ is batch size, $K$ is the requested number of tokens per query and the cap limits the candidate buffer. Each path uses its own dense reference, including the same weight representation and accumulation contract. Unless specified otherwise, BF16 denotes the weights, not rounding the input or output to BF16.
+
+\subsection{Controlled \texorpdfstring{$2\times 2$}{2x2} Ablation and Oracle-Gap Diagnostic}
+\label{sec:ablation}
+
+\begin{table}[htbp]
+\centering
+\caption{Controlled $2\times 2$ FP32 retention ablation ($K{=}1$, $n{=}128$ captured states per model; $n{=}64$ identical held-out tokens $[64,128)$ for \texttt{Peel-0/64}). Median vocabulary retained (\% and interpolated median row count); $0$ missed winners in every cell. Means and gaps are rounded separately. Bottom rows report the fixed-bound offline oracle floor $\#\{i : U_i \ge s^\star\}$ on group-32 INT4.}
+\label{tab:ablation}
+\small
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{llrrrrr}
+\toprule
+Representation & Model ($V \times D$) & Arm A: Std+$T_0$ & \textbf{Arm B: Std+$T$} & Arm C: Orth+$T_0$ & Arm D: Orth+$T$ & A/B \\
+\midrule
+BF16 $\to$ INT4 ($g{=}32$, \texttt{absmax/7}) & Qwen4 ($248\text{K}\times 2048$) & $73.62\%$ (182,814.5) & $\mathbf{0.31\%}$ \textbf{(766.0)} & $73.54\%$ (182,608.0) & $0.31\%$ (764.5) & $\mathbf{238.7\times}$ \\
+BF16 $\to$ Row INT4 (sym / asym) & Qwen4 ($248\text{K}\times 2048$) & $100.0\%$ / $100.0\%$ & $16.16\%$ / $5.52\%$ & $100.0\%$ / $100.0\%$ & $16.11\%$ / $5.50\%$ & $6.2\times$/$18.1\times$ \\
+$\text{Q8\_0}\,(g{=}32) \to 4{+}4$ & Qwen4 ($248\text{K}\times 2048$) & $47.71\%$ (118,471.5) & $\mathbf{0.17\%}$ \textbf{(425.0)} & $46.88\%$ (116,419.0) & $0.17\%$ (424.5) & $\mathbf{278.8\times}$ \\
+Row INT8 $4{+}4$ (\texttt{Peel-0} / \texttt{Peel-64}) & Qwen4 (held-out $64$) & $99.99\%$ / $90.26\%$ & $6.97\%$ / $\mathbf{1.01\%}$ & $99.99\%$ / $90.05\%$ & $6.95\%$ / $0.99\%$ & $14.4\times$/$\mathbf{89.5\times}$ \\
+\midrule
+BF16 $\to$ INT4 ($g{=}32$, \texttt{absmax/7}) & Inkling ($200\text{K}\times 2304$) & $0.06\%$ (121.5) & $\mathbf{0.0005\%}$ \textbf{(1.0)} & $0.05\%$ (99.5) & $0.0005\%$ (1.0) & $\mathbf{121.5\times}$ \\
+BF16 $\to$ Row INT4 (sym / asym) & Inkling ($200\text{K}\times 2304$) & $94.69\%$ / $47.10\%$ & $\mathbf{1.02\%}$ / $\mathbf{0.53\%}$ & $93.69\%$ / $36.15\%$ & $1.00\%$ / $0.51\%$ & $\mathbf{93.0\times}$/$\mathbf{88.5\times}$ \\
+$\text{Q8\_0}\,(g{=}32) \to 4{+}4$ & Inkling ($200\text{K}\times 2304$) & $0.03\%$ (69.0) & $\mathbf{0.001\%}$ \textbf{(2.0)} & $0.02\%$ (49.5) & $0.001\%$ (2.0) & $34.5\times$ \\
+Row INT8 $4{+}4$ (\texttt{Peel-0} / \texttt{Peel-64}) & Inkling (held-out $64$) & $72.17\%$ / $49.82\%$ & $0.84\%$ / $\mathbf{0.68\%}$ & $69.43\%$ / $46.55\%$ & $0.83\%$ / $0.67\%$ & $86.4\times$/$73.3\times$ \\
+\midrule
+\multicolumn{7}{l}{\emph{Oracle-gap diagnostic (group-32 INT4):} Qwen4 mean $1{,}283.47$ vs.\ oracle $1{,}275.48$ ($\mathbf{+7.98}$ rows / $\mathbf{0.626\%}$; seed rank-1 $93.75\%$, $|e_j|/R_j$ p50 $0.0142$);} \\
+\multicolumn{7}{l}{\hspace{1.4em}Inkling mean $230.27$ vs.\ oracle $230.26$ ($\mathbf{+0.016}$ rows / $\mathbf{0.007\%}$; seed rank-1 $97.66\%$, $|e_j|/R_j$ p50 $0.0136$).} \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+Table~\ref{tab:ablation} compares standard (Std) and mean-direction orthogonalized (Orth) proxies at two thresholds. Switching solely to $T = \max(T_0, s_j)$ collapses Qwen4 group-32 INT4 survivors $238.7\times$ ($182{,}814.5 \to 766.0$) and Inkling per-row INT4 $93.0\times$/$88.5\times$. Both threshold \emph{and} group scale matter on Qwen4: per-row sym INT4 with one exact leader still retains $40{,}120.5$ median rows (above cap $16{,}384$), whereas group-32 brings it to $766$.
+
+\subsection{Matched Per-Row INT8 and Grouped INT4 Controls}
+\label{sec:specpilot}
+
+\begin{table}[htbp]
+\centering
+\caption{Archived v1.0.0 GB10 DP4A comparison, $K=1$. Each entry gives median ms over 24 timing pairs; parentheses give fallbacks over the full $N$ evaluation tokens, not the timing sample. The reference is dense BF16. Both controls use our code; INT4 uses \texttt{absmax/7}. All shown arms recorded zero reference mismatches.}
+\label{tab:specpilot}
+\small
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{lrrrrrrrr}
+\toprule
+Model & $M$ & Cap & $N$ & Dense & INT8 $T_0$ & INT8 $T$ & INT4 $T_0$ & INT4 $T$ \\
+\midrule
+Qwen4 & 1 & 4096 & 512 & 4.2541 & 2.2086 (0) & 2.2148 (0) & 5.6748 (329) & 1.4186 (7) \\
+Qwen4 & 1 & 8192 & 512 & 4.2401 & 2.2167 (0) & 2.2152 (0) & 5.6503 (292) & 1.3909 (3) \\
+Qwen4 & 1 & 16384 & 512 & 4.3499 & 2.2276 (0) & 2.2292 (0) & 5.7405 (258) & 1.4877 (1) \\
+Qwen4 & 1 & 32768 & 512 & 4.4990 & 2.3222 (0) & 2.3373 (0) & 5.9932 (218) & 1.5456 (0) \\
+Qwen4 & 4 & 16384 & 128 & 4.5106 & 2.4227 (0) & 2.4174 (0) & 10.4476 (70) & 1.6230 (0) \\
+Qwen4 & 8 & 16384 & 128 & 8.4439 & 2.4442 (0) & 2.8006 (0) & 22.3718 (70) & 1.6838 (0) \\
+Inkling & 1 & 4096 & 512 & 3.8387 & 1.9828 (0) & 1.9838 (0) & 1.3214 (121) & 1.3111 (0) \\
+Inkling & 1 & 8192 & 512 & 4.2358 & 2.2395 (0) & 2.2518 (0) & 1.3598 (90) & 1.3399 (0) \\
+Inkling & 1 & 16384 & 512 & 3.9230 & 2.0410 (0) & 2.0586 (0) & 1.3667 (66) & 1.3571 (0) \\
+Inkling & 1 & 32768 & 512 & 3.8709 & 1.9971 (0) & 2.0058 (0) & 1.3472 (41) & 1.3412 (0) \\
+Inkling & 4 & 16384 & 128 & 3.8448 & 2.1738 (0) & 2.1780 (0) & 1.7006 (19) & 1.3775 (0) \\
+Inkling & 8 & 16384 & 128 & 7.6541 & 2.4666 (0) & 2.4735 (0) & 5.6713 (19) & 1.5734 (0) \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+At $M=1$ and cap $16{,}384$ on Qwen4 (Table~\ref{tab:specpilot}), the INT8 medians were similar ($2.2276$ and $2.2292$\,ms). For grouped INT4 the median fell from $5.7405$ to $1.4877$\,ms and fallbacks from $258/512$ to $1/512$. The 24 timing positions missed the $31{,}458$-survivor event at index 422 and included at most 456 survivors for the exact-leader arm. These medians do not measure fallback tails.
+
+\subsection{Head Latency and Memory Accounting}
+
+\begin{table}[htbp]
+\centering
+\caption{Archived v1.0.0 head latency ($K=1$, median ms, 24 pairs). GB10 uses full vocabularies; RTX 5070 Ti uses a fixed $65{,}536$-row prefix with a 64\,MiB eviction pass. Ref and Screen share a scoring contract (zero reported mismatches). CB denotes a separate \texttt{cuBLAS} comparator; Flood is the $x=0$ stress median. Dashes indicate unavailable values. FB counts fallbacks among $N$ evaluation tokens.}
+\label{tab:benchmarks}
+\small
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{lllrrrrrrrr}
+\toprule
+GPU & Model & Variant & $M$ & Cap & $N$ & Ref & Screen & CB & Flood & FB \\
+\midrule
+GB10 & Qwen4 & P1 DP4A & 1 & 16384 & 128 & 4.2037 & 1.4563 & 5.8089 & 5.6646 & 0 \\
+GB10 & Qwen4 & P1 DP4A & 4 & 16384 & 128 & 4.2233 & 1.5334 & 4.7722 & --- & 0 \\
+GB10 & Qwen4 & P1 DP4A & 8 & 16384 & 128 & 8.4771 & 1.5578 & 4.8380 & --- & 0 \\
+GB10 & Qwen4 & P1 DP4A & 17 & 16384 & 119 & 21.2427 & 4.5647 & 5.4450 & --- & 0 \\
+GB10 & Qwen4 & P1 FP32 & 1 & 16384 & 128 & 4.2425 & 1.5001 & 5.9013 & 5.7236 & 0 \\
+GB10 & Qwen4 & P2 CS & 1 & 16384 & 128 & 2.4386 & 1.4422 & --- & --- & 0 \\
+GB10 & Qwen4 & P2 CS & 8 & 16384 & 128 & 18.7092 & 1.5136 & --- & --- & 0 \\
+GB10 & Qwen4 & P2 L1 & 1 & 16384 & 128 & 2.3668 & 1.4024 & --- & --- & 0 \\
+GB10 & Qwen4 & P3 Peel-0 & 1 & 32768 & 64 & 2.1518 & 1.2578 & 2.3314 & --- & 2 \\
+GB10 & Qwen4 & P3 Peel-32 & 1 & 32768 & 64 & 2.1174 & 1.2199 & 2.2720 & --- & 1 \\
+GB10 & Qwen4 & P3 Peel-64 & 1 & 32768 & 64 & 2.1492 & 1.2434 & 2.3201 & 3.3830 & 0 \\
+GB10 & Qwen4 & P3 Peel-64 & 4 & 32768 & 64 & 2.4154 & 1.3279 & 2.3651 & --- & 0 \\
+GB10 & Qwen4 & P3 Peel-64 & 8 & 32768 & 64 & 4.8242 & 1.4849 & 2.4287 & --- & 0 \\
+GB10 & Qwen4 & P3 Peel-64 & 17 & 32768 & 51 & 11.6912 & 4.3977 & 2.8127 & --- & 0 \\
+GB10 & Inkling & P1 DP4A & 1 & 16384 & 128 & 3.8442 & 1.3212 & 4.2113 & 5.2134 & 0 \\
+GB10 & Inkling & P1 DP4A & 4 & 16384 & 128 & 3.8299 & 1.3596 & 4.2856 & --- & 0 \\
+GB10 & Inkling & P1 DP4A & 8 & 16384 & 128 & 7.6349 & 1.4524 & 4.3435 & --- & 0 \\
+GB10 & Inkling & P1 FP32 & 1 & 16384 & 128 & 3.9444 & 1.3530 & 4.4046 & --- & 0 \\
+GB10 & Inkling & P2 CS & 1 & 16384 & 128 & 2.1895 & 1.3387 & --- & --- & 0 \\
+GB10 & Inkling & P2 CS & 8 & 16384 & 128 & 17.3300 & 1.4245 & --- & --- & 0 \\
+GB10 & Inkling & P2 L1 & 1 & 16384 & 128 & 2.1664 & 1.3203 & --- & --- & 0 \\
+GB10 & Inkling & P3 Peel-64 & 1 & 32768 & 64 & 1.9429 & 1.1246 & 2.1129 & 3.0779 & 0 \\
+5070 Ti & Qwen4 & P3 Peel-0 & 1 & 16384 & 64 & 0.1823 & 0.1464 & 0.2089 & --- & 1 \\
+5070 Ti & Qwen4 & P3 Peel-32 & 1 & 16384 & 64 & 0.1823 & 0.1423 & 0.2089 & --- & 0 \\
+5070 Ti & Qwen4 & P3 Peel-64 & 1 & 16384 & 64 & 0.1823 & 0.1413 & 0.2109 & 0.3185 & 0 \\
+5070 Ti & Qwen4 & P3 Peel-64 & 4 & 16384 & 64 & 0.3666 & 0.1659 & 0.2130 & --- & 0 \\
+5070 Ti & Qwen4 & P3 Peel-64 & 8 & 16384 & 64 & 0.7270 & 0.2376 & 0.2150 & --- & 0 \\
+5070 Ti & Qwen4 & P3 Peel-64 & 17 & 16384 & 51 & 1.5995 & 0.5268 & 0.2212 & --- & 0 \\
+5070 Ti & Inkling & P1 DP4A & 1 & 16384 & 128 & 0.3809 & 0.1618 & 0.4198 & 0.5151 & 1 \\
+5070 Ti & Inkling & P2 CS & 1 & 16384 & 128 & 0.2150 & 0.1638 & --- & --- & 0 \\
+5070 Ti & Inkling & P3 Peel-64 & 1 & 16384 & 64 & 0.2028 & 0.1556 & 0.2294 & --- & 0 \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+Table~\ref{tab:benchmarks} uses P1 for BF16 with the default grouped proxy, P2 for block-scaled \texttt{Q8\_0}, and P3 for per-row INT8. P3 uses the $[64,128)$ holdout; only complete batches contribute. The matched comparison above uses a different evaluation set. Persistent allocations are separate from temporary packing and reusable workspace:
+\begin{itemize}[leftmargin=1.5em,itemsep=1pt]
+    \item \textbf{Path 1 (BF16$\to$group-32 INT4):} Persistent overhead is $V(D/2 + D/16 + 8)$ bytes ($+28.32\%$ Qwen4 / $+28.30\%$ Inkling: $288.1\,\text{MB}$ / $260.9\,\text{MB}$); temporary packing is $4\,\text{B}$. At $M=1$ and cap $16{,}384$, the archived GB10 DP4A workspace is $3{,}486{,}496$ bytes for Qwen4 and $2{,}835{,}314$ for Inkling.
+    \item \textbf{Path 2 ($\text{Q8\_0}\to 4{+}4$):} $0.00\%$ extra weight-plane bytes ($18{+}16{=}34\,\text{B}$/block), plus $8V$ persistent norm bytes ($+0.37\%$ Qwen4 / $+0.33\%$ Inkling); L1 mode (\texttt{E4H\_RAD\_L1\_NO\_RES\_NORM}) skips \texttt{d\_r\_tilde} reads during Stage~1 while still reading \texttt{d\_w\_hat\_norm} for DP4A activation error. Temporary packing requires one copy of the unsplit codes/scales ($540.3\,\text{MB}$ / $489.7\,\text{MB}$).
+    \item \textbf{Path 3 (Per-Row INT8$\to 4{+}4{+}$\texttt{Peel-64}):} Over $V(D{+}4)$ baseline bytes, \texttt{Peel-64} allocates $32V$ duplicated low nibbles $+$ $12V$ for three FP32 norms $+$ $D$ mask bytes $+$ $256$ index bytes $= \mathbf{44V + D + 256}$ bytes: exact overhead is \textbf{$2.1447\%$ ($10.93\,\text{MB}$)} on full Qwen4, \textbf{$1.9070\%$ ($8.81\,\text{MB}$)} on full Inkling, and $2.1460\%$ / $1.9081\%$ on the $65{,}536$-row prefixes (correcting the earlier $1.95\%$/$1.73\%$ figures that omitted one norm vector).
+\end{itemize}
+
+\subsection{Head Measurements During Greedy Decoding}
+\label{sec:e2e}
+
+\begin{table}[htbp]
+\centering
+\caption{Historical v1.0.0 GB10 head measurements. Sixteen prompts total (four per genre) at 32 steps each give 512 tokens per model. No token or score-bit mismatches against the respective dense BF16-weight head were recorded. Head ratios compare token medians, not model steps. Survivor counts precede fallback (cap $16{,}384$).}
+\label{tab:e2e}
+\small
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{llrrrrr}
+\toprule
+Model & Genre (tokens) & Dense p50 (ms) & Screen p50 / p95 (ms) & Head ratio & Survivors p50 / p95 / max & Fallbacks \\
+\midrule
+Qwen4 & Code ($128$) & $4.264\,\text{ms}$ & $1.473$ / $1.538\,\text{ms}$ & $2.89\times$ & $15.5$ / $509.1$ / $2{,}312$ & $0/128$ \\
+ & Math ($128$) & $4.353\,\text{ms}$ & $1.500$ / $1.581\,\text{ms}$ & $2.90\times$ & $38.0$ / $671.5$ / $4{,}700$ & $0/128$ \\
+ & Prose ($128$) & $4.356\,\text{ms}$ & $1.497$ / $1.580\,\text{ms}$ & $2.91\times$ & $34.0$ / $908.4$ / $15{,}055$ & $0/128$ \\
+ & JSON ($128$) & $4.334\,\text{ms}$ & $1.491$ / $1.582\,\text{ms}$ & $2.91\times$ & $17.5$ / $838.9$ / $31{,}458$ & $1/128$ \\
+ & \textbf{All ($512$, 16 pr.)} & $\mathbf{4.341\,\text{ms}}$ & $\mathbf{1.492}$ / $\mathbf{1.577\,\text{ms}}$ & $\mathbf{2.91\times}$ & $\mathbf{25.0}$ / $693.9$ / $31{,}458$ & $\mathbf{1/512}$ \\
+\midrule
+Inkling-2-Mini & Code ($128$) & $3.914\,\text{ms}$ & $1.341$ / $1.437\,\text{ms}$ & $2.92\times$ & $1.0$ / $67.6$ / $640$ & $0/128$ \\
+ & Math ($128$) & $3.925\,\text{ms}$ & $1.357$ / $1.449\,\text{ms}$ & $2.89\times$ & $1.0$ / $61.2$ / $266$ & $0/128$ \\
+ & Prose ($128$) & $3.923\,\text{ms}$ & $1.368$ / $1.485\,\text{ms}$ & $2.87\times$ & $9.5$ / $524.5$ / $1{,}467$ & $0/128$ \\
+ & JSON ($128$) & $3.892\,\text{ms}$ & $1.343$ / $1.449\,\text{ms}$ & $2.90\times$ & $1.0$ / $208.8$ / $872$ & $0/128$ \\
+ & \textbf{All ($512$, 16 pr.)} & $\mathbf{3.916\,\text{ms}}$ & $\mathbf{1.353}$ / $\mathbf{1.461\,\text{ms}}$ & $\mathbf{2.89\times}$ & $\mathbf{1.0}$ / $209.2$ / $1{,}467$ & $\mathbf{0/512}$ \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+Table~\ref{tab:e2e} describes the archived prompt set. On Qwen4 the mean of prompt-level times was $99.19$ versus $96.04$\,ms/token (dense versus screened). The dense-minus-screen difference averaged $+10.62$\,ms/token on even zero-based prompt indices and $-4.32$ on odd indices (eight each), while the corresponding differences in prompt-median head time were $2.84$ and $2.83$\,ms. Execution order is not logged per prompt, so parity cannot identify an order effect. The final step averaged $4.46$ versus $1.59$\,ms, close to head-only time. Attribution requires verified phase boundaries and a randomized within-prompt crossover with logged order.
+
+On Inkling, mean BF16 head time fell from $3.93$ to $1.37$\,ms. The synchronized \texttt{llama.cpp} step ($25.91$\,ms) was measured separately, not as a paired replacement. Screened and dense BF16 heads agreed on all 512 steps; BF16 and GGUF argmax agreed on 510. Neither model supports a causal whole-model speedup claim.
+
+\section{Limitations and Negative Results}
+\label{sec:limits}
+
+\begin{enumerate}[leftmargin=1.5em,itemsep=2pt]
+    \item \textbf{Overflow tails and $K{=}10$ hard negatives.} A full scan followed by dense fallback can cost more than dense evaluation alone (Tables~\ref{tab:v101-summary} and~\ref{tab:benchmarks}). In v1.0.1 synthetic $K{=}10$ verification, all $560/560$ rows per encoder overflowed cap $16{,}384$ ($101{,}936$--$211{,}891$ raw survivors; median $A/B$ $0.9424\times$ / $0.9403\times$). Even on real Qwen4 states where $K{=}10$ pruning succeeds net of fallbacks (Table~\ref{tab:v101-real}), ratios of medians ($9.5\times$--$14.5\times$) sharply overstate total-time gains ($3.2\times$--$5.4\times$) because rare fallback batches dominate cumulative latency.
+    \item \textbf{Arithmetic contracts.} On GB10 with Inkling P1 DP4A at $K=10$, screened results matched the FP32-input reference on all $1{,}280$ ranked positions, with $63/128$ fallbacks at cap $16{,}384$. The separate BF16-input \texttt{cuBLAS} comparison differed at 18 positions across nine queries. Casting FP32 activations can change the ordering of close scores.
+    \item \textbf{Larger selections.} On GB10, Qwen4 P3 \texttt{Peel-64} at $K=10$ recorded $41/64$ fallbacks, so $K=1$ results should not be extrapolated to larger $K$.
+    \item \textbf{Batch size.} At $M=17$ on Qwen4, \texttt{cuBLAS} INT8 was faster than P3 \texttt{Peel-64} on both devices. This comparator uses quantized activations rather than the FP32-input reference contract.
+    \item \textbf{Noise floor, Inkling-2-Mini BF16 availability, and open E2E work.} Despite byte-identical default packed planes and $80/82$ identical CUDA \texttt{.text} sections, v1.0.0 vs.\ v1.0.1 \texttt{ABSMAX\_DIV7} $K{=}1$ timing showed $\pm 4$--$8\%$ opposite-sign shape swings (Figure~\ref{fig:v101-parity-k10}a), establishing an ${\sim}8\%$ measurement noise floor and precluding universal zero-regression claims. While v1.0.1 is now verified on real Qwen4 weights across both GB10 (\texttt{sm\_121}) and RTX~5070~Ti (\texttt{sm\_120}), Inkling-2-Mini BF16 weights were unavailable locally for re-capture, and independent third-party reproduction and randomized within-prompt whole-model end-to-end crossovers remain open.
+\end{enumerate}
+
+\section{Conclusion}
+
+Under pointwise enclosure, one exact leader preserves all greedy maximizers. On 128 captured Qwen4 states, median candidate count fell from $182{,}814.5$ to $766$ under a fixed grouped INT4 proxy---a candidate-count reduction, not a decode speedup. Release v1.0.1 resolves the v1.0.0 optional signed-scale tie defect via deterministic lowest-index scale selection, passing all $78/78$ native Gate~B tests on both NVIDIA GB10 (\texttt{sm\_121}) and NVIDIA RTX~5070~Ti (\texttt{sm\_120}) and matching a $30.30\text{M}$-group/encoder CPU scale oracle ($209{,}881$ opposite-sign ties). Across an independent $128$-state real-weight \texttt{Qwen/Qwen4-35B-A3B@c93e56b8} re-capture archived in \texttt{repro/capture\_fixture/}, v1.0.1 records zero bound violations over $381{,}419{,}520$ row--query checks, zero ID or FP32 score-bit mismatches, and exact cross-GPU slack and overflow parity, achieving $2.83\times$/$2.81\times$ (GB10) and $2.70\times$/$3.11\times$ (RTX~5070~Ti) summed isolated-head ratios at $M{=}K{=}1$ DP4A and cutting $K{=}10$ DP4A overflows by $65\%$ with fixed \texttt{GGML\_Q4\_0} ($3.23\times$ GB10 / $4.81\times$ RTX~5070~Ti summed vs.\ $1.96\times$ / $2.19\times$ for \texttt{ABSMAX\_DIV7}). Inkling-2-Mini BF16 re-capture and randomized whole-model end-to-end attribution remain open work.
+
+{\small\raggedright
+\bibliographystyle{plain}
+\bibliography{references}
+}
+
+\end{document}
