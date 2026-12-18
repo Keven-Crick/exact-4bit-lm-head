@@ -4,6 +4,7 @@ type: article
 title: "Four-Bit Screening for Large-Vocabulary LM Heads: Exact-Leader Selection, Enclosure Failures and Head Latency"
 version: "1.0.1"
 date-released: "2026-12-18"
+doi: "10.5281/zenodo.25370453"
 license: Apache-2.0
 repository-code: "https://github.com/Keven-Crick/exact-4bit-lm-head"
 authors:

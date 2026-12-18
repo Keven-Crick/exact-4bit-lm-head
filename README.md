@@ -1,5 +1,7 @@
 # exact-4bit-lm-head (`v1.0.1`)
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25370453.svg)](https://doi.org/10.5281/zenodo.25370453) · **Zenodo (PDF + archive):** [10.5281/zenodo.25370453](https://zenodo.org/records/25370453) (Concept DOI: [10.5281/zenodo.25369716](https://doi.org/10.5281/zenodo.25369716)) · **Writeup:** [kevencrick.com/p/exact-4bit-lm-head/](https://kevencrick.com/p/exact-4bit-lm-head/)
+
 **Four-Bit Screening for Large-Vocabulary LM Heads on NVIDIA Blackwell GPUs (`sm_120` / `sm_121`)**
 
 Author: **Keven Crick** · License: **Apache-2.0** (canonical `LICENSE` + `NOTICE`) · Repository: [`github.com/Keven-Crick/exact-4bit-lm-head`](https://github.com/Keven-Crick/exact-4bit-lm-head) · Release Notes: [`RELEASE_NOTES_v1.0.1.md`](RELEASE_NOTES_v1.0.1.md)
