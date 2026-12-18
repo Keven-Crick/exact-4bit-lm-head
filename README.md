@@ -2,7 +2,7 @@
 
 **Four-Bit Screening for Large-Vocabulary LM Heads on NVIDIA Blackwell GPUs (`sm_120` / `sm_121`)**
 
-Author: **Keven Crick** · License: **Apache-2.0** (canonical `LICENSE` + `NOTICE`) · Repository: [`github.com/Keven-Crick/exact-4bit-lm-head`](https://github.com/Keven-Crick/exact-4bit-lm-head) · Release Notes: [`../RELEASE_NOTES_v1.0.1.md`](../RELEASE_NOTES_v1.0.1.md)
+Author: **Keven Crick** · License: **Apache-2.0** (canonical `LICENSE` + `NOTICE`) · Repository: [`github.com/Keven-Crick/exact-4bit-lm-head`](https://github.com/Keven-Crick/exact-4bit-lm-head) · Release Notes: [`RELEASE_NOTES_v1.0.1.md`](RELEASE_NOTES_v1.0.1.md)
 
 ---
 
@@ -14,9 +14,9 @@ Release **`v1.0.1`** closes the `v1.0.0` `E4H_ENC_GGML_Q4_0` signed-scale tie ad
 - **Upgrade Advisory:** **Do not reuse `v1.0.0` signed-mode (`E4H_ENC_GGML_Q4_0`) packed weights or cached radii.** Repack from the original BF16 weights with `v1.0.1` (or use the default `E4H_ENC_ABSMAX_DIV7` encoder, whose packed planes are byte-identical between `v1.0.0` and `v1.0.1`).
 - **Dual-GPU Verification (`sm_121` GB10 & `sm_120` RTX 5070 Ti, CUDA 13.0):**
   - **Native Gate B (`./build/exact_4bit_test`):** **`78/78` PASS**, `0` failures, `0` skips on **both** GB10 (`sm_121`) and RTX 5070 Ti (`sm_120`) (70 original stress/concurrency/adversarial tests + 8 signed-tie tests in `csrc/test_exact_4bit.cu`, `b3228f71...`).
-  - **Independent Real-Weight `Qwen/Qwen4-35B-A3B@c93e56b8` Re-Capture (`../repro/capture_fixture/`):** Over `128` archived fresh BF16 pre-head states (`seed = 1187`, raw model weights NOT bundled), `v1.0.1` recorded **`0 / 381,419,520`** real-weight bound violations (`254,279,680` on `sm_121` + `127,139,840` on `sm_120`), **`0`** ordered ID or FP32 score-bit mismatches, and bit-identical cross-GPU minimum slacks and census overflows (`(2, 40, 1, 19)` `ABSMAX_DIV7`; `(1, 14, 0, 7)` fixed `GGML_Q4_0`). At `M=K=1` DP4A, summed ratios are **`2.83×`/`2.81×`** on GB10 and **`2.70×`/`3.11×`** on RTX 5070 Ti (`ABSMAX_DIV7` / fixed `GGML_Q4_0`). At `M=1, K=10` DP4A, fixed `GGML_Q4_0` cuts cap-`16,384` overflows by **65%** (`40 -> 14/128`), raising summed speedup from **`1.96×` to `3.23×`** on GB10 and **`2.19×` to `4.81×`** on RTX 5070 Ti.
+  - **Independent Real-Weight `Qwen/Qwen4-35B-A3B@c93e56b8` Re-Capture (`repro/capture_fixture/`):** Over `128` archived fresh BF16 pre-head states (`seed = 1187`, raw model weights NOT bundled), `v1.0.1` recorded **`0 / 381,419,520`** real-weight bound violations (`254,279,680` on `sm_121` + `127,139,840` on `sm_120`), **`0`** ordered ID or FP32 score-bit mismatches, and bit-identical cross-GPU minimum slacks and census overflows (`(2, 40, 1, 19)` `ABSMAX_DIV7`; `(1, 14, 0, 7)` fixed `GGML_Q4_0`). At `M=K=1` DP4A, summed ratios are **`2.83×`/`2.81×`** on GB10 and **`2.70×`/`3.11×`** on RTX 5070 Ti (`ABSMAX_DIV7` / fixed `GGML_Q4_0`). At `M=1, K=10` DP4A, fixed `GGML_Q4_0` cuts cap-`16,384` overflows by **65%** (`40 -> 14/128`), raising summed speedup from **`1.96×` to `3.23×`** on GB10 and **`2.19×` to `4.81×`** on RTX 5070 Ti.
   - **Full-Plane CPU Scale Oracle & Synthetic GB10 Timing:** `30,296,656` group-32 blocks/encoder (`209,881` opposite-sign ties, `100%` SHA-256 scale-plane match); `0/24,640` mismatches across `960` paired `AB/BA` synthetic trials (`K=1` planted single-target best-case medians `3.0129×` / `3.0381×`; `K=10` hard-negative overflow exact fallback `0.9424×` / `0.9403×`; `80/82` identical ELF `.text` sections; `±4–8%` identical-code shape swings establishing an `~8%` noise floor).
-- **Scope Boundaries:** All `v1.0.1` timings measure isolated LM heads (no whole-model end-to-end speedup claim). Inkling-2-Mini BF16 weights were unavailable locally for `v1.0.1` re-capture. See `../RELEASE_NOTES_v1.0.1.md` and `../latex/main.pdf` for complete disclosures.
+- **Scope Boundaries:** All `v1.0.1` timings measure isolated LM heads (no whole-model end-to-end speedup claim). Inkling-2-Mini BF16 weights were unavailable locally for `v1.0.1` re-capture. See `RELEASE_NOTES_v1.0.1.md` and `latex/main.pdf` for complete disclosures.
 
 ---
 
@@ -36,7 +36,7 @@ All paths compile into a standalone CUDA C++17 shared library (`libexact_4bit_he
 ## Historical `v1.0.0` Model Records & Pure-Vector `v1.0.1` Figures
 
 - **`benchmarks/results/`** retains the archived `v1.0.0` model JSON records (`Qwen4-35B-A3B-Heretic` and `Inkling-2-Mini`) for provenance. In the `v3.3` manuscript, the 2 `v1.0.0` signed-scale audit files (`229,569,536` checks) and signed timing arms are excluded from retained historical claims, leaving `12` retained audits (`631,316,224` row–query checks, `0` lower/upper violations). Neither archived model benchmark establishes a causal whole-model end-to-end speedup.
-- **Pure-vector figures:** Verified `v1.0.1` pure-vector figures (Figures 1–3) are provided in `../latex/figures/` and regenerated cleanly from sealed receipts by `../repro/scripts/generate_figures.py`.
+- **Pure-vector figures:** Verified `v1.0.1` pure-vector figures (Figures 1–3) are provided in `latex/figures/` and regenerated cleanly from sealed receipts by `repro/scripts/generate_figures.py`.
 
 ---
 
@@ -44,7 +44,7 @@ All paths compile into a standalone CUDA C++17 shared library (`libexact_4bit_he
 
 ```bash
 # 1. Verify sealed v1.0.1 dual-GPU receipts, capture fixture, and patched source hashes (CPU-only, pure stdlib):
-python3 -IB ../repro/verify_all.py
+python3 -IB repro/verify_all.py
 
 # 2. Build and run the full 78-test CUDA suite (requires NVIDIA GPU + CUDA toolkit; sm_120 or sm_121):
 make clean && make -j4 CUDA_ARCH=sm_121 all
