@@ -81,6 +81,9 @@ Branch-and-bound pruning for exact top-$K$ inner-product retrieval has deep root
 \paragraph{Certified Quantized LM-Head Screening.}
 We study greedy screening in the setting of \texttt{exact-lm-head}~\cite{bonner2026exactlmhead}. Our matched per-row INT8 control is our own implementation, not a measurement of that package or of \texttt{SpecPilot}~\cite{specpilot2026}. Outlier handling in INT8 inference~\cite{dettmers2022llmint8} motivates separating selected channels. Our experiments measure head selection, not block verification~\cite{sun2025block} or frequency-ranked speculative sampling~\cite{zhao2025frspec}.
 
+\paragraph{Prior Certified Exact Screening of LM Output Heads.}
+Certified exact screening of LM output heads has prior art. Mausberg~\cite{mausberg2026workverifier} bounds every logit from an int8 copy of the head and recomputes only candidates that could win, matching the production kernel's BF16 rounding and tie rule. Le~\cite{le2026analog} certifies exact output-layer top-$K$ behind a noisy analog pre-filter and, under the same exactness requirement, reports int8 (per-row) and int4 (group-64) deterministic-bound baselines in direct simulation ($0.27$--$0.51$ read fraction). \texttt{CSV-Decode}~\cite{liu2025csvdecode} uses offline vocabulary clustering and geometric centroid-plus-radius bounds for exact top-$K$ sub-vocabulary decoding, and \texttt{CertEx}~\cite{zhao2026certex} applies low-precision certified exclusion to exact GPU $k$NN. Our contribution is the measured group-32 4-bit (\texttt{ABSMAX\_DIV7} / \texttt{GGML\_Q4\_0}) CUDA implementation on Blackwell, the signed-tie enclosure defect and its fix, and the Lean development.
+
 \section{Selection Theorem and Numerical Assumptions}
 \label{sec:theory}
 

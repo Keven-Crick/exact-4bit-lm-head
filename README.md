@@ -42,6 +42,14 @@ All paths compile into a standalone CUDA C++17 shared library (`libexact_4bit_he
 
 ---
 
+## Related Work
+
+Certified exact screening of LM output heads has prior art. Mausberg ([`doi:10.5281/zenodo.23147447`](https://doi.org/10.5281/zenodo.23147447), Oct 2026) bounds every logit from an int8 copy of the head and recomputes only candidates that could win, matching the production kernel's BF16 rounding and tie rule. Le ([`doi:10.5281/zenodo.24912384`](https://doi.org/10.5281/zenodo.24912384), latest [`24912385`](https://doi.org/10.5281/zenodo.24912385), Dec 2026) certifies exact output-layer top-`k` behind a noisy analog pre-filter and, under the same exactness requirement, reports int8 (per-row) and int4 (group-64) deterministic-bound baselines in direct simulation (`0.27–0.51` read fraction). `CSV-Decode` (Liu et al., [`arXiv:2511.21702v2`](https://arxiv.org/abs/2511.21702v2), Nov 2025) uses offline vocabulary clustering and geometric centroid-plus-radius bounds for exact top-`k` sub-vocabulary decoding, and `CertEx` (Zhao, [`arXiv:2610.21325`](https://arxiv.org/abs/2610.21325)) applies low-precision certified exclusion to exact GPU kNN. The `exact-lm-head` package by Bonner ([`github.com/bbopen/exact-lm-head`](https://github.com/bbopen/exact-lm-head), Dec 2026) is the setting in which our greedy screening is studied; the matched per-row INT8 control here is our own implementation, not a measurement of that package.
+
+Our contribution is the measured group-32 4-bit (`ABSMAX_DIV7` / `GGML_Q4_0`) CUDA implementation on Blackwell, the signed-tie enclosure defect and its fix, and the Lean development. Priority is unassessed.
+
+---
+
 ## Quickstart & Verification
 
 ```bash

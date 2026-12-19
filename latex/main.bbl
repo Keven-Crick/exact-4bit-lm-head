@@ -44,6 +44,15 @@ Nicholas~J. Higham.
 \newblock
   \href{https://doi.org/10.1137/1.9780898718027}{doi:10.1137/1.9780898718027}.
 
+\bibitem{le2026analog}
+Duy~Phuc Le.
+\newblock Certified analog screening: Exact language-model decoding and exact
+  vector retrieval with a noisy analog pre-filter.
+\newblock Zenodo, December 2026.
+\newblock
+  \href{https://doi.org/10.5281/zenodo.24912384}{doi:10.5281/zenodo.24912384}
+  (latest version \href{https://doi.org/10.5281/zenodo.24912385}{24912385}).
+
 \bibitem{li2017fexipro}
 Hui Li, Tsz~Nam Chan, Man~Lung Yiu, and Nikos Mamoulis.
 \newblock {FEXIPRO}: Fast and exact inner product retrieval in recommender
@@ -61,6 +70,21 @@ Kunjun Li, Wenhao Chai, Yihao Liang, Yuezhou Hu, Shuyao Xu, Yi~Pan, William~X.
 \newblock {\em arXiv preprint}, November 2026.
 \newblock \href{https://arxiv.org/abs/2611.02501}{arXiv:2611.02501}.
 
+\bibitem{liu2025csvdecode}
+Dong Liu, Shu Wang, Yanxuan Yu, Haisheng Wang, and Ben Lengerich.
+\newblock {CSV-Decode}: Certifiable sub-vocabulary decoding for efficient large
+  language model inference.
+\newblock {\em arXiv preprint}, November 2025.
+\newblock \href{https://arxiv.org/abs/2511.21702v2}{arXiv:2511.21702v2}.
+
+\bibitem{mausberg2026workverifier}
+Samuel Mausberg.
+\newblock The work a verifier needs: Certified int8 output heads that match a
+  production kernel's rounding.
+\newblock Zenodo, October 2026.
+\newblock
+  \href{https://doi.org/10.5281/zenodo.23147447}{doi:10.5281/zenodo.23147447}.
+
 \bibitem{sun2025block}
 Ziteng Sun, Uri Mendlovic, Yaniv Leviathan, Asaf Aharoni, Jae~Hun Ro, Ahmad
   Beirami, and Ananda~Theertha Suresh.
@@ -68,6 +92,12 @@ Ziteng Sun, Uri Mendlovic, Yaniv Leviathan, Asaf Aharoni, Jae~Hun Ro, Ahmad
 \newblock In {\em International Conference on Learning Representations (ICLR)},
   2025.
 \newblock \href{https://arxiv.org/abs/2403.10444}{arXiv:2403.10444}.
+
+\bibitem{zhao2026certex}
+Dongfang Zhao.
+\newblock {CertEx}: Exact visual retrieval at scale by certified exclusion.
+\newblock {\em arXiv preprint}, October 2026.
+\newblock \href{https://arxiv.org/abs/2610.21325}{arXiv:2610.21325}.
 
 \bibitem{zhao2025frspec}
 Weilin Zhao, Tengyu Pan, Xu~Han, Yudi Zhang, Ao~Sun, Yuxiang Huang, Kaihuo
