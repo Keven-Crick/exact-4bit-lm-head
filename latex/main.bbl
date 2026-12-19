@@ -47,7 +47,7 @@ Nicholas~J. Higham.
 \bibitem{le2026analog}
 Duy~Phuc Le.
 \newblock Certified analog screening: Exact language-model decoding and exact
-  vector retrieval with a noisy analog pre-filter.
+  vector retrieval with a noisy in-memory pre-filter.
 \newblock Zenodo, December 2026.
 \newblock
   \href{https://doi.org/10.5281/zenodo.24912384}{doi:10.5281/zenodo.24912384}
